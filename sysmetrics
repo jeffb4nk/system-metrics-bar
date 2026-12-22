@@ -1,0 +1,1385 @@
+#!/bin/sh
+# sysmetrics — métricas de sistema para barras (POSIX sh, Linux)
+#
+# Backend único: lee /proc y /sys (más df para discos) y renderiza la salida
+# en el formato de cada barra: line, snapshot, waybar, i3blocks, polybar, xfce.
+# Sin dependencias fuera de sh, awk, df y coreutils.
+
+LC_ALL=C
+export LC_ALL
+unset IFS
+
+VERSION='1.0.0'
+
+DEFAULT_TEMPLATE='CPU {cpu} {cpu_temp} | RAM {ram} | DISK {disk} | GPU {gpu_temp} {gpu_use} {gpu_fan} | NET {net} | UP {uptime}'
+DEFAULT_SHORT='CPU {cpu} | RAM {ram} | NET {net}'
+DEFAULT_INTERVAL=1
+DEFAULT_SEPARATOR='|'
+DEFAULT_DISK_MOUNT=/
+DEFAULT_NET_INTERFACE=auto
+DEFAULT_CPU_HWMON='k10temp,coretemp,zenpower,cpu_thermal,soc_thermal'
+DEFAULT_GPU_HWMON='nouveau,amdgpu,nvidia,radeon'
+DEFAULT_TH_CPU=80
+DEFAULT_TH_RAM=90
+DEFAULT_TH_DISK=90
+DEFAULT_TH_GPU_TEMP=80
+
+# Raíces normalizadas (sin '/' final).
+SYS_ROOT_N=${SYS_ROOT:-/}
+SYS_ROOT_N=${SYS_ROOT_N%/}
+PROC_ROOT_N=${PROC_ROOT:-/proc}
+PROC_ROOT_N=${PROC_ROOT_N%/}
+
+# ---------------------------------------------------------------- utilidades
+
+is_uint() {
+	case "${1:-}" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+# strip0 <valor> -> _S0 (entero sin ceros a la izquierda; base decimal segura)
+strip0() {
+	_S0=${1:-0}
+	while :; do
+		case "$_S0" in
+		0?*) _S0=${_S0#0} ;;
+		*) break ;;
+		esac
+	done
+	[ -n "$_S0" ] || _S0=0
+}
+
+# round_pct <parte> <total> -> _RP  (round(parte*100/total), mitad hacia arriba)
+round_pct() {
+	_RP=$(( ($1 * 200 + $2) / ($2 * 2) ))
+}
+
+# round_div <num> <den> -> _RD  (round(num/den), mitad hacia arriba)
+round_div() {
+	_RD=$(( ($1 * 2 + $2) / ($2 * 2) ))
+}
+
+# read_int_file <archivo> -> RI_VAL (entero normalizado) ; rc 0 si es entero no negativo
+read_int_file() {
+	RI_VAL=''
+	[ -r "$1" ] || return 1
+	_r=''
+	IFS= read -r _r < "$1" || :
+	[ -n "$_r" ] || return 1
+	case "$_r" in
+	*[!0-9]*) return 1 ;;
+	esac
+	strip0 "$_r"
+	RI_VAL=$_S0
+	return 0
+}
+
+# read_line_val <archivo> -> _RL (primera línea, sin newline)
+read_line_val() {
+	_RL=''
+	[ -r "$1" ] || return 1
+	IFS= read -r _RL < "$1" || :
+	[ -n "$_RL" ] || return 1
+	return 0
+}
+
+# to_cs <segundos> -> _CS en centésimas; rc 1 si inválido
+to_cs() {
+	_s=${1:-}
+	[ -n "$_s" ] || return 1
+	case "$_s" in
+	*[!0-9.]*) return 1 ;;
+	esac
+	_i=${_s%%.*}
+	if [ "$_i" = "$_s" ]; then
+		_f=''
+	else
+		_f=${_s#*.}
+	fi
+	case "$_f" in
+	*.*) return 1 ;;
+	*[!0-9]*) return 1 ;;
+	esac
+	is_uint "$_i" || return 1
+	strip0 "$_i"
+	_i=$_S0
+	_f="${_f}00"
+	_f=${_f%"${_f#??}"}
+	strip0 "$_f"
+	_f=$_S0
+	_CS=$(( _i * 100 + _f ))
+	return 0
+}
+
+# replace_all <texto> <patrón-literal> <valor> -> RA
+replace_all() {
+	[ -n "${2:-}" ] || { RA=$1; return 0; }
+	ra_s=$1
+	ra_out=''
+	while :; do
+		case "$ra_s" in
+		*"$2"*)
+			ra_out="$ra_out${ra_s%%"$2"*}$3"
+			ra_s=${ra_s#*"$2"}
+			;;
+		*)
+			ra_out="$ra_out$ra_s"
+			break
+			;;
+		esac
+	done
+	RA=$ra_out
+}
+
+# ---------------------------------------------------------------- config (INI)
+
+cfg_defaults() {
+	CFG_INTERVAL=$DEFAULT_INTERVAL
+	CFG_TEMPLATE=$DEFAULT_TEMPLATE
+	CFG_SHORT_TEMPLATE=$DEFAULT_SHORT
+	CFG_SEPARATOR=$DEFAULT_SEPARATOR
+	CFG_DISK_MOUNT=$DEFAULT_DISK_MOUNT
+	CFG_NET_INTERFACE=$DEFAULT_NET_INTERFACE
+	CFG_CPU_HWMON=$DEFAULT_CPU_HWMON
+	CFG_GPU_HWMON=$DEFAULT_GPU_HWMON
+	CFG_TH_CPU=$DEFAULT_TH_CPU
+	CFG_TH_RAM=$DEFAULT_TH_RAM
+	CFG_TH_DISK=$DEFAULT_TH_DISK
+	CFG_TH_GPU_TEMP=$DEFAULT_TH_GPU_TEMP
+	CFG_FILE=''
+	CFG_WARNINGS=''
+}
+
+cfg_warn() {
+	if [ -z "$CFG_WARNINGS" ]; then
+		CFG_WARNINGS="warning: $1"
+	else
+		CFG_WARNINGS="${CFG_WARNINGS}
+warning: $1"
+	fi
+}
+
+cfg_load() {
+	cfg_defaults
+	if [ -n "${SYSMB_CONFIG:-}" ]; then
+		CFG_FILE=$SYSMB_CONFIG
+	else
+		CFG_FILE="${HOME:-}/.config/system-metrics-bar/config"
+	fi
+	[ -r "$CFG_FILE" ] || return 0
+	_cfg_out=$(awk '
+		BEGIN {
+			n = split("general.interval general.template general.short_template general.separator metrics.disk_mount metrics.net_interface sensors.cpu_hwmon sensors.gpu_hwmon thresholds.cpu_percent thresholds.ram_percent thresholds.disk_percent thresholds.gpu_temp_c", keys, " ")
+			for (i = 1; i <= n; i++) known[keys[i]] = 1
+			sec = ""
+		}
+		{
+			line = $0
+			sub(/\r$/, "", line)
+			sub(/^[ \t]+/, "", line)
+			sub(/[ \t]+$/, "", line)
+			if (line == "" || line ~ /^[#;]/) next
+			if (line ~ /^\[[^]]*\]$/) {
+				sec = substr(line, 2, length(line) - 2)
+				sub(/^[ \t]+/, "", sec)
+				sub(/[ \t]+$/, "", sec)
+				if (sec == "") printf "warn\tlinea %d: seccion vacia\n", NR
+				next
+			}
+			pos = index(line, "=")
+			if (pos == 0) {
+				printf "warn\tlinea %d: linea malformada: %s\n", NR, line
+				next
+			}
+			key = substr(line, 1, pos - 1)
+			val = substr(line, pos + 1)
+			sub(/^[ \t]+/, "", key)
+			sub(/[ \t]+$/, "", key)
+			sub(/^[ \t]+/, "", val)
+			sub(/[ \t]+$/, "", val)
+			if (key == "") {
+				printf "warn\tlinea %d: clave vacia\n", NR
+				next
+			}
+			if (sec == "") {
+				printf "warn\tlinea %d: clave fuera de seccion: %s\n", NR, key
+				next
+			}
+			full = sec "." key
+			if (!(full in known)) {
+				printf "warn\tlinea %d: clave desconocida: %s\n", NR, full
+				next
+			}
+			printf "ok\t%s\t%s\n", full, val
+		}
+	' "$CFG_FILE" 2>/dev/null) || _cfg_out=''
+
+	_T='	'
+	while IFS= read -r _l; do
+		case "$_l" in
+		ok"$_T"*)
+			_r=${_l#ok"$_T"}
+			_k=${_r%%"$_T"*}
+			_v=${_r#*"$_T"}
+			case "$_k" in
+			general.interval) CFG_INTERVAL=$_v ;;
+			general.template) CFG_TEMPLATE=$_v ;;
+			general.short_template) CFG_SHORT_TEMPLATE=$_v ;;
+			general.separator) CFG_SEPARATOR=$_v ;;
+			metrics.disk_mount) CFG_DISK_MOUNT=$_v ;;
+			metrics.net_interface) CFG_NET_INTERFACE=$_v ;;
+			sensors.cpu_hwmon) CFG_CPU_HWMON=$_v ;;
+			sensors.gpu_hwmon) CFG_GPU_HWMON=$_v ;;
+			thresholds.cpu_percent) CFG_TH_CPU=$_v ;;
+			thresholds.ram_percent) CFG_TH_RAM=$_v ;;
+			thresholds.disk_percent) CFG_TH_DISK=$_v ;;
+			thresholds.gpu_temp_c) CFG_TH_GPU_TEMP=$_v ;;
+			esac
+			;;
+		warn"$_T"*)
+			cfg_warn "config: ${_l#warn"$_T"}"
+			;;
+		esac
+	done <<EOF
+$_cfg_out
+EOF
+
+	[ -n "$CFG_TEMPLATE" ] || CFG_TEMPLATE=$DEFAULT_TEMPLATE
+	[ -n "$CFG_SHORT_TEMPLATE" ] || CFG_SHORT_TEMPLATE=$DEFAULT_SHORT
+	[ -n "$CFG_DISK_MOUNT" ] || CFG_DISK_MOUNT=$DEFAULT_DISK_MOUNT
+	[ -n "$CFG_NET_INTERFACE" ] || CFG_NET_INTERFACE=$DEFAULT_NET_INTERFACE
+	[ -n "$CFG_CPU_HWMON" ] || CFG_CPU_HWMON=$DEFAULT_CPU_HWMON
+	[ -n "$CFG_GPU_HWMON" ] || CFG_GPU_HWMON=$DEFAULT_GPU_HWMON
+	if ! is_uint "$CFG_INTERVAL" || [ "$CFG_INTERVAL" -lt 1 ]; then CFG_INTERVAL=$DEFAULT_INTERVAL; fi
+	if ! is_uint "$CFG_TH_CPU"; then CFG_TH_CPU=$DEFAULT_TH_CPU; fi
+	if ! is_uint "$CFG_TH_RAM"; then CFG_TH_RAM=$DEFAULT_TH_RAM; fi
+	if ! is_uint "$CFG_TH_DISK"; then CFG_TH_DISK=$DEFAULT_TH_DISK; fi
+	if ! is_uint "$CFG_TH_GPU_TEMP"; then CFG_TH_GPU_TEMP=$DEFAULT_TH_GPU_TEMP; fi
+	return 0
+}
+
+# ---------------------------------------------------------------- estado
+
+state_init() {
+	STATE_OK=''
+	if [ ! -d "$STATE_DIR" ]; then
+		mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+		chmod 700 "$STATE_DIR" 2>/dev/null || :
+	fi
+	if [ -w "$STATE_DIR" ] && [ -x "$STATE_DIR" ]; then
+		STATE_OK=1
+	fi
+	return 0
+}
+
+state_put() { # <nombre> <contenido>
+	[ -n "$STATE_OK" ] || return 0
+	_sp_tmp="$STATE_DIR/.tmp.$$"
+	if printf '%s\n' "$2" > "$_sp_tmp" 2>/dev/null; then
+		mv -f "$_sp_tmp" "$STATE_DIR/$1" 2>/dev/null || rm -f "$_sp_tmp" 2>/dev/null
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------- tiempo
+
+now_epoch() {
+	NOW=''
+	if [ -n "${SYSMB_NOW:-}" ] && is_uint "$SYSMB_NOW"; then
+		strip0 "$SYSMB_NOW"
+		NOW=$_S0
+		return 0
+	fi
+	_now=$(date +%s 2>/dev/null) || _now=''
+	if is_uint "$_now"; then
+		NOW=$_now
+	else
+		NOW=0
+	fi
+}
+
+# ---------------------------------------------------------------- hwmon
+
+# discover_hwmon <lista-separada-por-comas> -> HWMON_DIR (dir o vacío)
+discover_hwmon() {
+	HWMON_DIR=''
+	_dw_cands=$1
+	_dw_best=''
+	_dw_bp=999999
+	_dw_bn=999999
+	for _dw_d in "$SYS_ROOT_N/sys/class/hwmon"/hwmon*; do
+		[ -d "$_dw_d" ] || continue
+		[ -r "$_dw_d/name" ] || continue
+		_dw_nm=''
+		IFS= read -r _dw_nm < "$_dw_d/name" || :
+		[ -n "$_dw_nm" ] || continue
+		_dw_num=${_dw_d##*/hwmon}
+		is_uint "$_dw_num" || continue
+		strip0 "$_dw_num"
+		_dw_num=$_S0
+		_dw_prio=-1
+		_dw_i=0
+		_dw_rest=$_dw_cands
+		while [ -n "$_dw_rest" ]; do
+			case "$_dw_rest" in
+			*,*)
+				_dw_c=${_dw_rest%%,*}
+				_dw_rest=${_dw_rest#*,}
+				;;
+			*)
+				_dw_c=$_dw_rest
+				_dw_rest=''
+				;;
+			esac
+			while :; do
+				case "$_dw_c" in
+				' '*) _dw_c=${_dw_c# } ;;
+				*) break ;;
+				esac
+			done
+			while :; do
+				case "$_dw_c" in
+				*' ') _dw_c=${_dw_c% } ;;
+				*) break ;;
+				esac
+			done
+			if [ "$_dw_c" = "$_dw_nm" ]; then
+				_dw_prio=$_dw_i
+				break
+			fi
+			_dw_i=$((_dw_i + 1))
+		done
+		[ "$_dw_prio" -ge 0 ] || continue
+		if [ "$_dw_prio" -lt "$_dw_bp" ] || { [ "$_dw_prio" -eq "$_dw_bp" ] && [ "$_dw_num" -lt "$_dw_bn" ]; }; then
+			_dw_bp=$_dw_prio
+			_dw_bn=$_dw_num
+			_dw_best=$_dw_d
+		fi
+	done
+	HWMON_DIR=$_dw_best
+}
+
+# metric_temp_from <dir-hwmon> -> _MT_TEMP (°C o vacío)
+metric_temp_from() {
+	_MT_TEMP=''
+	if read_int_file "$1/temp1_input"; then
+		round_div "$RI_VAL" 1000
+		_MT_TEMP=$_RD
+	fi
+}
+
+# ---------------------------------------------------------------- métricas
+
+metric_uptime() {
+	V_UPTIME_RAW=''
+	V_UPTIME_S=''
+	V_UPTIME_DISPLAY=''
+	UPTIME_CS=''
+	[ -r "$PROC_ROOT_N/uptime" ] || return 0
+	_u=''
+	read -r _u _ign < "$PROC_ROOT_N/uptime" || :
+	[ -n "$_u" ] || return 0
+	_i=${_u%%.*}
+	if [ "$_i" = "$_u" ]; then _f=''; else _f=${_u#*.}; fi
+	is_uint "$_i" || return 0
+	case "$_f" in
+	*[!0-9]*) _f='' ;;
+	esac
+	strip0 "$_i"
+	_i=$_S0
+	_f="${_f}00"
+	_f=${_f%"${_f#??}"}
+	strip0 "$_f"
+	_f=$_S0
+	UPTIME_CS=$(( _i * 100 + _f ))
+	V_UPTIME_RAW=$_u
+	V_UPTIME_S=$_i
+	_ud=$(( _i / 86400 ))
+	_uh=$(( (_i % 86400) / 3600 ))
+	_um=$(( (_i % 3600) / 60 ))
+	if [ "$_ud" -ge 1 ]; then
+		V_UPTIME_DISPLAY="${_ud}d ${_uh}h"
+	elif [ "$_uh" -ge 1 ]; then
+		V_UPTIME_DISPLAY="${_uh}h ${_um}m"
+	else
+		V_UPTIME_DISPLAY="${_um}m"
+	fi
+}
+
+metric_cpu() {
+	V_CPU_PCT=''
+	_seen=0
+	[ -r "$PROC_ROOT_N/stat" ] || return 0
+	while read -r _k _f1 _f2 _f3 _f4 _f5 _f6 _f7 _f8 _rest; do
+		if [ "$_k" = "cpu" ]; then
+			_seen=1
+			break
+		fi
+	done < "$PROC_ROOT_N/stat"
+	[ "$_seen" -eq 1 ] || return 0
+	_total=0
+	for _v in "$_f1" "$_f2" "$_f3" "$_f4" "$_f5" "$_f6" "$_f7" "$_f8"; do
+		[ -n "$_v" ] || _v=0
+		is_uint "$_v" || return 0
+		strip0 "$_v"
+		_total=$(( _total + _S0 ))
+	done
+	_idle=0
+	for _v in "$_f4" "$_f5"; do
+		[ -n "$_v" ] || _v=0
+		strip0 "$_v"
+		_idle=$(( _idle + _S0 ))
+	done
+	_have_prev=0
+	if [ -n "$STATE_OK" ] && [ -r "$STATE_DIR/cpu" ]; then
+		_pt=''
+		_pi=''
+		read -r _pt _pi < "$STATE_DIR/cpu" || :
+		if is_uint "$_pt" && is_uint "$_pi"; then
+			_have_prev=1
+		fi
+	fi
+	if [ "$_have_prev" -eq 1 ]; then
+		strip0 "$_pt"
+		_pt=$_S0
+		strip0 "$_pi"
+		_pi=$_S0
+		_dt=$(( _total - _pt ))
+		_di=$(( _idle - _pi ))
+		if [ "$_dt" -le 0 ]; then
+			_pct=0
+		else
+			_busy=$(( _dt - _di ))
+			[ "$_busy" -lt 0 ] && _busy=0
+			[ "$_busy" -gt "$_dt" ] && _busy=$_dt
+			round_pct "$_busy" "$_dt"
+			_pct=$_RP
+		fi
+	else
+		if [ "$_total" -le 0 ]; then
+			_pct=0
+		else
+			_busy=$(( _total - _idle ))
+			[ "$_busy" -lt 0 ] && _busy=0
+			[ "$_busy" -gt "$_total" ] && _busy=$_total
+			round_pct "$_busy" "$_total"
+			_pct=$_RP
+		fi
+	fi
+	V_CPU_PCT=$_pct
+	state_put cpu "$_total $_idle"
+}
+
+metric_cpu_temp() {
+	V_CPU_TEMP_C=''
+	discover_hwmon "$CFG_CPU_HWMON"
+	HWMON_CPU_DIR=$HWMON_DIR
+	[ -n "$HWMON_CPU_DIR" ] || return 0
+	metric_temp_from "$HWMON_CPU_DIR"
+	V_CPU_TEMP_C=$_MT_TEMP
+}
+
+metric_ram() {
+	V_MEM_TOTAL_KIB=''
+	V_MEM_USED_KIB=''
+	V_MEM_PCT=''
+	[ -r "$PROC_ROOT_N/meminfo" ] || return 0
+	_mt=''
+	_ma=''
+	_mf=''
+	_mb=''
+	_mc=''
+	while read -r _k _val _u; do
+		case "$_k" in
+		MemTotal:) _mt=$_val ;;
+		MemAvailable:) _ma=$_val ;;
+		MemFree:) _mf=$_val ;;
+		Buffers:) _mb=$_val ;;
+		Cached:) _mc=$_val ;;
+		esac
+	done < "$PROC_ROOT_N/meminfo"
+	is_uint "$_mt" || return 0
+	strip0 "$_mt"
+	_mt=$_S0
+	[ "$_mt" -gt 0 ] || return 0
+	_used=''
+	if is_uint "$_ma"; then
+		strip0 "$_ma"
+		_used=$(( _mt - _S0 ))
+	elif is_uint "$_mf"; then
+		strip0 "$_mf"
+		_free=$_S0
+		_b=0
+		_c=0
+		if is_uint "$_mb"; then strip0 "$_mb"; _b=$_S0; fi
+		if is_uint "$_mc"; then strip0 "$_mc"; _c=$_S0; fi
+		_used=$(( _mt - _free - _b - _c ))
+	else
+		return 0
+	fi
+	[ "$_used" -lt 0 ] && _used=0
+	[ "$_used" -gt "$_mt" ] && _used=$_mt
+	round_pct "$_used" "$_mt"
+	V_MEM_TOTAL_KIB=$_mt
+	V_MEM_USED_KIB=$_used
+	V_MEM_PCT=$_RP
+}
+
+metric_disk() {
+	V_DISK_TOTAL_KIB=''
+	V_DISK_USED_KIB=''
+	V_DISK_PCT=''
+	_df=${SYSMB_DF:-df}
+	_out=''
+	_out=$("$_df" -P -k "$CFG_DISK_MOUNT" 2>/dev/null) || return 0
+	[ -n "$_out" ] || return 0
+	_kt=''
+	_ku=''
+	while IFS= read -r _line; do
+		[ -n "$_line" ] || continue
+		set -f
+		set -- $_line
+		set +f
+		[ "$#" -ge 5 ] || continue
+		_f_total=$2
+		_f_used=$3
+		_f_cap=$5
+		is_uint "$_f_total" || continue
+		is_uint "$_f_used" || continue
+		case "$_f_cap" in
+		*%*) ;;
+		*) continue ;;
+		esac
+		_kt=$_f_total
+		_ku=$_f_used
+	done <<EOF
+$_out
+EOF
+	[ -n "$_kt" ] || return 0
+	[ -n "$_ku" ] || return 0
+	strip0 "$_kt"
+	_kt=$_S0
+	strip0 "$_ku"
+	_ku=$_S0
+	[ "$_kt" -gt 0 ] || return 0
+	[ "$_ku" -gt "$_kt" ] && _ku=$_kt
+	round_pct "$_ku" "$_kt"
+	V_DISK_TOTAL_KIB=$_kt
+	V_DISK_USED_KIB=$_ku
+	V_DISK_PCT=$_RP
+}
+
+metric_gpu() {
+	V_GPU_PRESENT=false
+	V_GPU_TEMP_C=''
+	V_GPU_USE_PCT=''
+	V_GPU_FAN_PCT=''
+	discover_hwmon "$CFG_GPU_HWMON"
+	HWMON_GPU_DIR=$HWMON_DIR
+	_gpu_busy=0
+	_gpu_use_raw=''
+	for _bp in "$SYS_ROOT_N/sys/class/drm"/card*/device/gpu_busy_percent; do
+		[ -r "$_bp" ] || continue
+		if read_int_file "$_bp"; then
+			_gpu_busy=1
+			_gpu_use_raw=$RI_VAL
+			break
+		fi
+	done
+	if [ -z "$HWMON_GPU_DIR" ] && [ "$_gpu_busy" -eq 0 ]; then
+		return 0
+	fi
+	V_GPU_PRESENT=true
+	if [ -n "$HWMON_GPU_DIR" ]; then
+		metric_temp_from "$HWMON_GPU_DIR"
+		V_GPU_TEMP_C=$_MT_TEMP
+		if read_int_file "$HWMON_GPU_DIR/pwm1"; then
+			_pwm=$RI_VAL
+			_max=255
+			if read_int_file "$HWMON_GPU_DIR/pwm1_max" && [ "$RI_VAL" -gt 0 ]; then
+				_max=$RI_VAL
+			fi
+			round_pct "$_pwm" "$_max"
+			_fan=$_RP
+			[ "$_fan" -gt 100 ] && _fan=100
+			V_GPU_FAN_PCT=$_fan
+		elif read_int_file "$HWMON_GPU_DIR/fan1_input"; then
+			_pwm=$RI_VAL
+			if read_int_file "$HWMON_GPU_DIR/fan1_max" && [ "$RI_VAL" -gt 0 ]; then
+				round_pct "$_pwm" "$RI_VAL"
+				_fan=$_RP
+				[ "$_fan" -gt 100 ] && _fan=100
+				V_GPU_FAN_PCT=$_fan
+			fi
+		fi
+	fi
+	if [ "$_gpu_busy" -eq 1 ]; then
+		V_GPU_USE_PCT=$_gpu_use_raw
+	fi
+}
+
+net_auto_iface() {
+	NET_AUTO=''
+	if [ -r "$PROC_ROOT_N/net/route" ]; then
+		while read -r _ri _rd _rr; do
+			if [ "$_rd" = "00000000" ] && [ -n "$_ri" ]; then
+				NET_AUTO=$_ri
+				return 0
+			fi
+		done < "$PROC_ROOT_N/net/route"
+	fi
+	_first=''
+	for _nd in "$SYS_ROOT_N/sys/class/net"/*; do
+		[ -d "$_nd" ] || continue
+		_nm=${_nd##*/}
+		[ "$_nm" = "lo" ] && continue
+		[ -n "$_first" ] || _first=$_nm
+		_st=''
+		IFS= read -r _st < "$_nd/operstate" 2>/dev/null || :
+		if [ "$_st" = "up" ]; then
+			NET_AUTO=$_nm
+			return 0
+		fi
+	done
+	NET_AUTO=$_first
+	return 0
+}
+
+metric_net() {
+	V_NET_IFACE=''
+	V_NET_RX_BYTES=''
+	V_NET_TX_BYTES=''
+	V_NET_RX_RATE=''
+	V_NET_TX_RATE=''
+	_if=''
+	if [ -n "$CFG_NET_INTERFACE" ] && [ "$CFG_NET_INTERFACE" != "auto" ]; then
+		_if=$CFG_NET_INTERFACE
+	else
+		net_auto_iface
+		_if=$NET_AUTO
+	fi
+	[ -n "$_if" ] || return 0
+	_nd="$SYS_ROOT_N/sys/class/net/$_if"
+	_rx=''
+	_tx=''
+	if read_int_file "$_nd/statistics/rx_bytes"; then
+		_rx=$RI_VAL
+	elif read_int_file "$_nd/rx_bytes"; then
+		_rx=$RI_VAL
+	fi
+	if read_int_file "$_nd/statistics/tx_bytes"; then
+		_tx=$RI_VAL
+	elif read_int_file "$_nd/tx_bytes"; then
+		_tx=$RI_VAL
+	fi
+	[ -n "$_rx" ] || return 0
+	[ -n "$_tx" ] || return 0
+	V_NET_IFACE=$_if
+	V_NET_RX_BYTES=$_rx
+	V_NET_TX_BYTES=$_tx
+	_rrate=0
+	_trate=0
+	_have_prev=0
+	if [ -n "$STATE_OK" ] && [ -r "$STATE_DIR/net" ]; then
+		_pif=''
+		_prx=''
+		_ptx=''
+		_pu=''
+		read -r _pif _prx _ptx _pu < "$STATE_DIR/net" || :
+		if [ -n "$_pif" ] && is_uint "$_prx" && is_uint "$_ptx" && [ -n "$_pu" ]; then
+			_have_prev=1
+		fi
+	fi
+	if [ "$_have_prev" -eq 1 ] && [ "$_pif" = "$_if" ] && [ -n "$UPTIME_CS" ]; then
+		if to_cs "$_pu"; then
+			_pcs=$_CS
+			if [ "$UPTIME_CS" -gt "$_pcs" ]; then
+				_dcs=$(( UPTIME_CS - _pcs ))
+				_dcs2=$(( _dcs / 2 ))
+				strip0 "$_prx"
+				_prx=$_S0
+				strip0 "$_ptx"
+				_ptx=$_S0
+				_drx=$(( _rx - _prx ))
+				_dtx=$(( _tx - _ptx ))
+				if [ "$_drx" -ge 0 ]; then
+					_rrate=$(( (_drx * 100 + _dcs2) / _dcs ))
+				fi
+				if [ "$_dtx" -ge 0 ]; then
+					_trate=$(( (_dtx * 100 + _dcs2) / _dcs ))
+				fi
+			fi
+		fi
+	fi
+	V_NET_RX_RATE=$_rrate
+	V_NET_TX_RATE=$_trate
+	if [ -n "$UPTIME_RAW" ]; then
+		state_put net "$_if $_rx $_tx $UPTIME_RAW"
+	fi
+}
+
+# ---------------------------------------------------------------- formato
+
+fmt_rate() { # <bytes/s> -> _FR
+	_r=$1
+	if [ "$_r" -lt 1024 ]; then
+		_FR="${_r}B/s"
+	elif [ "$_r" -lt 1048576 ]; then
+		_t=$(( (_r * 20 + 1024) / 2048 ))
+		_FR="$(( _t / 10 )).$(( _t % 10 ))K/s"
+	else
+		_t=$(( (_r * 20 + 1048576) / 2097152 ))
+		_FR="$(( _t / 10 )).$(( _t % 10 ))M/s"
+	fi
+}
+
+human_kib() { # <KiB> -> _HK
+	_k=$1
+	if [ "$_k" -ge 1048576 ]; then
+		_t=$(( (_k * 20 + 1048576) / 2097152 ))
+		_HK="$(( _t / 10 )).$(( _t % 10 ))G"
+	else
+		_t=$(( (_k * 2 + 1024) / 2048 ))
+		_HK="${_t}M"
+	fi
+}
+
+compute_tokens() {
+	if [ -n "$V_CPU_PCT" ]; then T_CPU="${V_CPU_PCT}%"; else T_CPU='n/d'; fi
+	if [ -n "$V_CPU_TEMP_C" ]; then T_CPU_TEMP="${V_CPU_TEMP_C}°C"; else T_CPU_TEMP='n/d'; fi
+	if [ -n "$V_MEM_TOTAL_KIB" ]; then
+		human_kib "$V_MEM_USED_KIB"
+		_hu=$_HK
+		human_kib "$V_MEM_TOTAL_KIB"
+		_ht=$_HK
+		T_RAM="${_hu}/${_ht} (${V_MEM_PCT}%)"
+	else
+		T_RAM='n/d'
+	fi
+	if [ -n "$V_DISK_TOTAL_KIB" ]; then
+		human_kib "$V_DISK_USED_KIB"
+		_hu=$_HK
+		human_kib "$V_DISK_TOTAL_KIB"
+		_ht=$_HK
+		T_DISK="${_hu}/${_ht} (${V_DISK_PCT}%)"
+	else
+		T_DISK='n/d'
+	fi
+	if [ "$V_GPU_PRESENT" = "true" ]; then
+		if [ -n "$V_GPU_TEMP_C" ]; then T_GPU_TEMP="${V_GPU_TEMP_C}°C"; else T_GPU_TEMP='n/d'; fi
+		if [ -n "$V_GPU_USE_PCT" ]; then T_GPU_USE="${V_GPU_USE_PCT}%"; else T_GPU_USE='n/d'; fi
+		if [ -n "$V_GPU_FAN_PCT" ]; then T_GPU_FAN="${V_GPU_FAN_PCT}%"; else T_GPU_FAN='n/d'; fi
+	else
+		T_GPU_TEMP=''
+		T_GPU_USE=''
+		T_GPU_FAN=''
+	fi
+	if [ -n "$V_NET_IFACE" ]; then
+		fmt_rate "$V_NET_RX_RATE"
+		_fr=$_FR
+		fmt_rate "$V_NET_TX_RATE"
+		_ft=$_FR
+		T_NET="↓${_fr} ↑${_ft}"
+	else
+		T_NET='n/d'
+	fi
+	if [ -n "$V_UPTIME_DISPLAY" ]; then
+		T_UPTIME=$V_UPTIME_DISPLAY
+	else
+		T_UPTIME='n/d'
+	fi
+}
+
+# ---------------------------------------------------------------- render
+
+apply_template() { # <template> -> RENDERED
+	_t=$1
+	replace_all "$_t" '{cpu}' "$T_CPU"
+	_t=$RA
+	replace_all "$_t" '{cpu_temp}' "$T_CPU_TEMP"
+	_t=$RA
+	replace_all "$_t" '{ram}' "$T_RAM"
+	_t=$RA
+	replace_all "$_t" '{disk}' "$T_DISK"
+	_t=$RA
+	replace_all "$_t" '{gpu_temp}' "$T_GPU_TEMP"
+	_t=$RA
+	replace_all "$_t" '{gpu_use}' "$T_GPU_USE"
+	_t=$RA
+	replace_all "$_t" '{gpu_fan}' "$T_GPU_FAN"
+	_t=$RA
+	replace_all "$_t" '{net}' "$T_NET"
+	_t=$RA
+	replace_all "$_t" '{uptime}' "$T_UPTIME"
+	_t=$RA
+	RENDERED=$_t
+}
+
+clean_line() { # <texto> -> CLEAN
+	_c=$1
+	set -f
+	set -- $_c
+	set +f
+	_c=''
+	for _w in "$@"; do
+		if [ -z "$_c" ]; then _c=$_w; else _c="$_c $_w"; fi
+	done
+	_sep=${CFG_SEPARATOR:-|}
+	if [ -n "$_sep" ]; then
+		while :; do
+			case "$_c" in
+			*"$_sep $_sep"*)
+				replace_all "$_c" "$_sep $_sep" "$_sep"
+				_c=$RA
+				;;
+			*"$_sep$_sep"*)
+				replace_all "$_c" "$_sep$_sep" "$_sep"
+				_c=$RA
+				;;
+			*) break ;;
+			esac
+		done
+		while :; do
+			case "$_c" in
+			"$_sep" | "$_sep "*) : ;;
+			*) break ;;
+			esac
+			_c=${_c#"$_sep"}
+			while :; do
+				case "$_c" in
+				' '*) _c=${_c# } ;;
+				*) break ;;
+				esac
+			done
+		done
+		while :; do
+			case "$_c" in
+			*" $_sep") _c=${_c%" $_sep"} ;;
+			*"$_sep") _c=${_c%"$_sep"} ;;
+			*) break ;;
+			esac
+		done
+	fi
+	CLEAN=$_c
+}
+
+line_render() {
+	_tpl=$CFG_TEMPLATE
+	apply_template "$_tpl"
+	clean_line "$RENDERED"
+	LINE=$CLEAN
+}
+
+line_short() {
+	_tpl=$CFG_SHORT_TEMPLATE
+	apply_template "$_tpl"
+	clean_line "$RENDERED"
+	SHORT_LINE=$CLEAN
+}
+
+tooltip_render() {
+	_tt="CPU: ${T_CPU} (${T_CPU_TEMP})"
+	_tt="${_tt}
+RAM: ${T_RAM}"
+	_tt="${_tt}
+DISK (${CFG_DISK_MOUNT}): ${T_DISK}"
+	if [ "$V_GPU_PRESENT" = "true" ]; then
+		_tt="${_tt}
+GPU: ${T_GPU_TEMP} uso ${T_GPU_USE} fan ${T_GPU_FAN}"
+	fi
+	if [ -n "$V_NET_IFACE" ]; then
+		_tt="${_tt}
+NET (${V_NET_IFACE}): ${T_NET}"
+	else
+		_tt="${_tt}
+NET: ${T_NET}"
+	fi
+	_tt="${_tt}
+UPTIME: ${T_UPTIME}"
+	TOOLTIP=$_tt
+}
+
+class_compute() {
+	CLASS=ok
+	if [ -n "$V_CPU_PCT" ] && [ "$V_CPU_PCT" -ge "$CFG_TH_CPU" ]; then CLASS=warning; fi
+	if [ -n "$V_MEM_PCT" ] && [ "$V_MEM_PCT" -ge "$CFG_TH_RAM" ]; then CLASS=warning; fi
+	if [ -n "$V_DISK_PCT" ] && [ "$V_DISK_PCT" -ge "$CFG_TH_DISK" ]; then CLASS=warning; fi
+	if [ -n "$V_GPU_TEMP_C" ] && [ "$V_GPU_TEMP_C" -ge "$CFG_TH_GPU_TEMP" ]; then CLASS=warning; fi
+}
+
+json_escape() { # <texto> -> JESC
+	JESC=$(JIN=$1 awk 'BEGIN {
+		for (i = 1; i < 32; i++) ctl[sprintf("%c", i)] = i
+		hex = "0123456789abcdef"
+		s = ENVIRON["JIN"]
+		n = length(s)
+		out = ""
+		for (i = 1; i <= n; i++) {
+			c = substr(s, i, 1)
+			if (c == "\\") out = out "\\\\"
+			else if (c == "\"") out = out "\\\""
+			else if (c == "\n") out = out "\\n"
+			else if (c == "\r") out = out "\\r"
+			else if (c == "\t") out = out "\\t"
+			else if (c in ctl) {
+				code = ctl[c]
+				out = out "\\u00" substr(hex, int(code / 16) + 1, 1) substr(hex, (code % 16) + 1, 1)
+			} else out = out c
+		}
+		printf "%s", out
+	}')
+}
+
+xml_escape() { # <texto> -> XESC (saltos como &#10;)
+	XESC=$(XIN=$1 awk 'BEGIN {
+		s = ENVIRON["XIN"]
+		n = length(s)
+		out = ""
+		for (i = 1; i <= n; i++) {
+			c = substr(s, i, 1)
+			if (c == "&") out = out "&amp;"
+			else if (c == "<") out = out "&lt;"
+			else if (c == ">") out = out "&gt;"
+			else if (c == "\n") out = out "&#10;"
+			else if (c == "\r") out = out ""
+			else out = out c
+		}
+		printf "%s", out
+	}')
+}
+
+polybar_escape() { # <texto> -> PESC
+	replace_all "$1" '%' '%%'
+	PESC=$RA
+}
+
+render_snapshot() {
+	now_epoch
+	_ts=$NOW
+	json_escape "$CFG_DISK_MOUNT"
+	_js_dm=${JESC:-/}
+	_mount_json="\"$_js_dm\""
+	if [ -n "$V_NET_IFACE" ]; then
+		json_escape "$V_NET_IFACE"
+		_iface_json="\"$JESC\""
+	else
+		_iface_json=null
+	fi
+	# lista missing
+	_mj=''
+	for _m in $MISSING; do
+		json_escape "$_m"
+		if [ -z "$_mj" ]; then
+			_mj="\"$JESC\""
+		else
+			_mj="${_mj},\"$JESC\""
+		fi
+	done
+
+	_v=$V_UPTIME_S; [ -n "$_v" ] || _v=null; _j_upt=$_v
+	_v=$V_CPU_PCT; [ -n "$_v" ] || _v=null; _j_cpu=$_v
+	_v=$V_CPU_TEMP_C; [ -n "$_v" ] || _v=null; _j_cput=$_v
+	_v=$V_MEM_TOTAL_KIB; [ -n "$_v" ] || _v=null; _j_mt=$_v
+	_v=$V_MEM_USED_KIB; [ -n "$_v" ] || _v=null; _j_mu=$_v
+	_v=$V_MEM_PCT; [ -n "$_v" ] || _v=null; _j_mp=$_v
+	_v=$V_DISK_TOTAL_KIB; [ -n "$_v" ] || _v=null; _j_dt=$_v
+	_v=$V_DISK_USED_KIB; [ -n "$_v" ] || _v=null; _j_du=$_v
+	_v=$V_DISK_PCT; [ -n "$_v" ] || _v=null; _j_dp=$_v
+	_v=$V_GPU_TEMP_C; [ -n "$_v" ] || _v=null; _j_gt=$_v
+	_v=$V_GPU_USE_PCT; [ -n "$_v" ] || _v=null; _j_gu=$_v
+	_v=$V_GPU_FAN_PCT; [ -n "$_v" ] || _v=null; _j_gf=$_v
+	_v=$V_NET_RX_BYTES; [ -n "$_v" ] || _v=null; _j_rx=$_v
+	_v=$V_NET_TX_BYTES; [ -n "$_v" ] || _v=null; _j_tx=$_v
+	_v=$V_NET_RX_RATE; [ -n "$_v" ] || _v=null; _j_rr=$_v
+	_v=$V_NET_TX_RATE; [ -n "$_v" ] || _v=null; _j_tr=$_v
+
+	SNAPSHOT="{\"timestamp\":${_ts},\"uptime_seconds\":${_j_upt},\"cpu_percent\":${_j_cpu},\"cpu_temp_c\":${_j_cput},\"mem_total_kib\":${_j_mt},\"mem_used_kib\":${_j_mu},\"mem_percent\":${_j_mp},\"disk_mount\":${_mount_json},\"disk_total_kib\":${_j_dt},\"disk_used_kib\":${_j_du},\"disk_percent\":${_j_dp},\"gpu_present\":${V_GPU_PRESENT},\"gpu_temp_c\":${_j_gt},\"gpu_use_percent\":${_j_gu},\"gpu_fan_percent\":${_j_gf},\"net_iface\":${_iface_json},\"net_rx_bytes\":${_j_rx},\"net_tx_bytes\":${_j_tx},\"net_rx_rate_bps\":${_j_rr},\"net_tx_rate_bps\":${_j_tr},\"missing\":[${_mj}],\"class\":\"${CLASS}\"}"
+	printf '%s\n' "$SNAPSHOT"
+}
+
+render_waybar() {
+	json_escape "$LINE"
+	_et=$JESC
+	json_escape "$TOOLTIP"
+	_etip=$JESC
+	printf '{"text":"%s","tooltip":"%s","class":"%s"}\n' "$_et" "$_etip" "$CLASS"
+}
+
+render_i3blocks() {
+	line_short
+	_col=''
+	if [ "$CLASS" = "warning" ]; then _col='#f38ba8'; fi
+	printf '%s\n%s\n%s\n' "$LINE" "$SHORT_LINE" "$_col"
+}
+
+render_polybar() {
+	polybar_escape "$LINE"
+	if [ "$CLASS" = "warning" ]; then
+		printf '%%{F#f38ba8}%s%%{F-}\n' "$PESC"
+	else
+		printf '%s\n' "$PESC"
+	fi
+}
+
+render_xfce() {
+	xml_escape "$LINE"
+	_xt=$XESC
+	xml_escape "$TOOLTIP"
+	_xtool=$XESC
+	printf '<txt>%s</txt><tool>%s</tool>\n' "$_xt" "$_xtool"
+}
+
+# ---------------------------------------------------------------- colecta
+
+miss_add() {
+	if [ -z "$MISSING" ]; then
+		MISSING=$1
+	else
+		MISSING="$MISSING $1"
+	fi
+}
+
+build_missing() {
+	MISSING=''
+	if [ -z "$V_UPTIME_S" ]; then miss_add uptime_seconds; fi
+	if [ -z "$V_CPU_PCT" ]; then miss_add cpu_percent; fi
+	if [ -z "$V_CPU_TEMP_C" ]; then miss_add cpu_temp_c; fi
+	if [ -z "$V_MEM_TOTAL_KIB" ]; then
+		miss_add mem_total_kib
+		miss_add mem_used_kib
+		miss_add mem_percent
+	fi
+	if [ -z "$V_DISK_TOTAL_KIB" ]; then
+		miss_add disk_total_kib
+		miss_add disk_used_kib
+		miss_add disk_percent
+	fi
+	if [ -z "$V_GPU_TEMP_C" ]; then miss_add gpu_temp_c; fi
+	if [ -z "$V_GPU_USE_PCT" ]; then miss_add gpu_use_percent; fi
+	if [ -z "$V_GPU_FAN_PCT" ]; then miss_add gpu_fan_percent; fi
+	if [ -z "$V_NET_IFACE" ]; then
+		miss_add net_iface
+		miss_add net_rx_bytes
+		miss_add net_tx_bytes
+		miss_add net_rx_rate_bps
+		miss_add net_tx_rate_bps
+	fi
+}
+
+collect_all() {
+	V_UPTIME_RAW=''
+	V_UPTIME_S=''
+	V_UPTIME_DISPLAY=''
+	UPTIME_CS=''
+	V_CPU_PCT=''
+	V_CPU_TEMP_C=''
+	V_MEM_TOTAL_KIB=''
+	V_MEM_USED_KIB=''
+	V_MEM_PCT=''
+	V_DISK_TOTAL_KIB=''
+	V_DISK_USED_KIB=''
+	V_DISK_PCT=''
+	V_GPU_PRESENT=false
+	V_GPU_TEMP_C=''
+	V_GPU_USE_PCT=''
+	V_GPU_FAN_PCT=''
+	V_NET_IFACE=''
+	V_NET_RX_BYTES=''
+	V_NET_TX_BYTES=''
+	V_NET_RX_RATE=''
+	V_NET_TX_RATE=''
+	HWMON_CPU_DIR=''
+	HWMON_GPU_DIR=''
+	MISSING=''
+	state_init
+	metric_uptime
+	metric_cpu
+	metric_cpu_temp
+	metric_ram
+	metric_disk
+	metric_gpu
+	metric_net
+	build_missing
+	compute_tokens
+	tooltip_render
+	class_compute
+}
+
+run_tick() { # <subcomando>
+	collect_all
+	case "$1" in
+	line)
+		line_render
+		printf '%s\n' "$LINE"
+		;;
+	snapshot)
+		render_snapshot
+		;;
+	waybar)
+		line_render
+		render_waybar
+		;;
+	i3blocks)
+		line_render
+		render_i3blocks
+		;;
+	polybar)
+		line_render
+		render_polybar
+		;;
+	xfce)
+		line_render
+		render_xfce
+		;;
+	esac
+}
+
+# ---------------------------------------------------------------- CLI
+
+usage() {
+	cat <<'EOF'
+sysmetrics — métricas de sistema para barras (POSIX sh, Linux)
+
+Uso:
+  sysmetrics [subcomando] [--watch [N]]
+  sysmetrics --check
+  sysmetrics --help | --version
+
+Subcomandos:
+  line       Línea de texto con las métricas (por defecto)
+  snapshot   JSON de una línea con todas las métricas
+  waybar     JSON para módulo custom de waybar
+  i3blocks   Tres líneas: full_text, short_text, color
+  polybar    Línea con % escapado a %% (markup de color en warning)
+  xfce       XML <txt>...</txt><tool>...</tool> para xfce4-genmon
+  detect     Detecta barras en ejecución y sugiere subcomando
+
+Opciones:
+  --watch [N]  Repite la salida cada N segundos (entero >= 1; por defecto, interval de config)
+  --check    Autodiagnóstico: config, sensores, estado y tiempo del tick
+  --help     Muestra esta ayuda
+  --version  Muestra la versión
+
+Config: ~/.config/system-metrics-bar/config (override SYSMB_CONFIG)
+Estado: ${XDG_RUNTIME_DIR:-/tmp}/sysmetrics-$UID (override SYSMB_STATE_DIR)
+EOF
+}
+
+version() {
+	printf 'sysmetrics %s\n' "$VERSION"
+}
+
+cmd_check() {
+	_t0=$(date +%s%N 2>/dev/null) || _t0=''
+	collect_all
+	_t1=$(date +%s%N 2>/dev/null) || _t1=''
+	_ms=0
+	case "$_t0" in
+	'' | *[!0-9]*) _ms=0 ;;
+	*)
+		case "$_t1" in
+		'' | *[!0-9]*) _ms=0 ;;
+		*) _ms=$(( (_t1 - _t0) / 1000000 )) ;;
+		esac
+		;;
+	esac
+	printf 'sysmetrics %s\n' "$VERSION"
+	if [ -n "$CFG_FILE" ] && [ -r "$CFG_FILE" ]; then
+		printf 'config: %s\n' "$CFG_FILE"
+	else
+		printf 'config: %s (no existe; se usan defaults internos)\n' "$CFG_FILE"
+	fi
+	printf 'template: %s\n' "$CFG_TEMPLATE"
+	if [ -n "$CFG_WARNINGS" ]; then
+		printf '%s\n' "$CFG_WARNINGS"
+	fi
+	if [ -n "$HWMON_CPU_DIR" ]; then
+		_cn='?'
+		read_line_val "$HWMON_CPU_DIR/name" && _cn=$_RL
+		_raw='n/d'
+		read_line_val "$HWMON_CPU_DIR/temp1_input" && _raw=$_RL
+		printf 'sensor CPU: %s en %s (temp1_input=%s)\n' "$_cn" "$HWMON_CPU_DIR" "$_raw"
+	else
+		printf 'sensor CPU: no detectado (candidatos: %s)\n' "$CFG_CPU_HWMON"
+	fi
+	if [ -n "$HWMON_GPU_DIR" ]; then
+		_gn='?'
+		read_line_val "$HWMON_GPU_DIR/name" && _gn=$_RL
+		_graw='n/d'
+		read_line_val "$HWMON_GPU_DIR/temp1_input" && _graw=$_RL
+		printf 'sensor GPU: %s en %s (temp1_input=%s)\n' "$_gn" "$HWMON_GPU_DIR" "$_graw"
+	else
+		printf 'sensor GPU: no detectado (candidatos: %s)\n' "$CFG_GPU_HWMON"
+	fi
+	_busy_txt='no disponible'
+	for _bp in "$SYS_ROOT_N/sys/class/drm"/card*/device/gpu_busy_percent; do
+		if [ -r "$_bp" ]; then
+			read_line_val "$_bp" && _busy_txt="$_bp=$_RL"
+			break
+		fi
+	done
+	printf 'gpu_busy_percent: %s\n' "$_busy_txt"
+	if [ -n "$V_NET_IFACE" ]; then
+		printf 'red: interfaz %s\n' "$V_NET_IFACE"
+	else
+		printf 'red: interfaz no detectada\n'
+	fi
+	if [ -n "$V_DISK_TOTAL_KIB" ]; then
+		printf 'disco: %s -> %s\n' "$CFG_DISK_MOUNT" "$T_DISK"
+	else
+		printf 'disco: %s -> n/d\n' "$CFG_DISK_MOUNT"
+	fi
+	if [ -n "$STATE_OK" ]; then
+		printf 'estado: %s (escribible)\n' "$STATE_DIR"
+	else
+		printf 'estado: %s (NO escribible)\n' "$STATE_DIR"
+	fi
+	printf 'último tick: %s ms\n' "$_ms"
+	if [ -n "$STATE_OK" ]; then
+		printf 'result: OK\n'
+		return 0
+	fi
+	printf 'result: ERROR (directorio de estado no escribible)\n'
+	return 1
+}
+
+cmd_detect() {
+	_found=0
+	for _f in "$PROC_ROOT_N"/*/comm; do
+		[ -r "$_f" ] || continue
+		_comm=''
+		IFS= read -r _comm < "$_f" || :
+		[ -n "$_comm" ] || continue
+		case "$_comm" in
+		waybar) _sug='waybar' ;;
+		polybar) _sug='polybar' ;;
+		i3blocks) _sug='i3blocks' ;;
+		xfce4-panel) _sug='xfce' ;;
+		plasmashell) _sug='line (widget Command Output)' ;;
+		tint2 | lxpanel | gnome-shell) _sug='line (no soportado en v1)' ;;
+		*) continue ;;
+		esac
+		_pid=${_f#"$PROC_ROOT_N"/}
+		_pid=${_pid%/comm}
+		printf '%s (pid %s) -> sysmetrics %s\n' "$_comm" "$_pid" "$_sug"
+		_found=1
+	done
+	if [ "$_found" -eq 0 ]; then
+		printf '%s\n' 'No se detectaron barras conocidas; usa: sysmetrics line'
+	fi
+	return 0
+}
+
+main() {
+	WATCH=''
+	WATCH_SET=0
+	SUBCMD=''
+	CHECK=0
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		--help | -h)
+			usage
+			exit 0
+			;;
+		--version | -V)
+			version
+			exit 0
+			;;
+		--check)
+			CHECK=1
+			shift
+			;;
+		--watch)
+			if [ "$#" -ge 2 ] && is_uint "$2"; then
+				_w=$2
+				shift 2
+				strip0 "$_w"
+				_w=$_S0
+				if [ "$_w" -lt 1 ]; then
+					printf 'sysmetrics: --watch debe ser >= 1\n' >&2
+					exit 2
+				fi
+				WATCH=$_w
+			else
+				# Sin N: se usa interval de la config tras cfg_load.
+				shift
+			fi
+			WATCH_SET=1
+			;;
+		--watch=*)
+			_w=${1#--watch=}
+			shift
+			if ! is_uint "$_w"; then
+				printf 'sysmetrics: --watch inválido: %s\n' "$_w" >&2
+				exit 2
+			fi
+			strip0 "$_w"
+			_w=$_S0
+			if [ "$_w" -lt 1 ]; then
+				printf 'sysmetrics: --watch debe ser >= 1\n' >&2
+				exit 2
+			fi
+			WATCH=$_w
+			WATCH_SET=1
+			;;
+		-*)
+			printf 'sysmetrics: opción desconocida: %s\n' "$1" >&2
+			exit 2
+			;;
+		*)
+			if [ -n "$SUBCMD" ]; then
+				printf 'sysmetrics: argumento inesperado: %s\n' "$1" >&2
+				exit 2
+			fi
+			SUBCMD=$1
+			shift
+			;;
+		esac
+	done
+
+	# Ruta de estado por defecto.
+	if [ -n "${SYSMB_STATE_DIR:-}" ]; then
+		STATE_DIR=$SYSMB_STATE_DIR
+	else
+		STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/sysmetrics-$(id -u)"
+	fi
+	STATE_OK=''
+
+	cfg_load
+
+	if [ "$WATCH_SET" -eq 1 ] && [ -z "$WATCH" ]; then
+		WATCH=$CFG_INTERVAL
+	fi
+
+	if [ "$CHECK" -eq 1 ]; then
+		cmd_check
+		exit $?
+	fi
+
+	case "$SUBCMD" in
+	'') _cmd=line ;;
+	line | snapshot | waybar | i3blocks | polybar | xfce | detect) _cmd=$SUBCMD ;;
+	*)
+		printf 'sysmetrics: subcomando desconocido: %s\n' "$SUBCMD" >&2
+		exit 2
+		;;
+	esac
+
+	if [ "$_cmd" = "detect" ]; then
+		cmd_detect
+		exit $?
+	fi
+
+	if [ "$WATCH_SET" -eq 1 ]; then
+		while :; do
+			run_tick "$_cmd"
+			sleep "$WATCH"
+		done
+	fi
+	run_tick "$_cmd"
+	exit 0
+}
+
+main "$@"

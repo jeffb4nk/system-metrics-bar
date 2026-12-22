@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stub de `df -P -k` para un mount con espacios (última columna con espacios).
+# total=2097152 KiB (2.0G)  used=1048576 KiB (1.0G)  pct=50
+cat <<'TABLE'
+Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/sdb1 2097152 1048576 1048576 50% /mnt/my disk
+TABLE

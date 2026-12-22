@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stub de `df` que falla (mount inexistente / sin permisos).
+echo "df: error de prueba" >&2
+exit 1

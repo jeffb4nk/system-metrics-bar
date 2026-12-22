@@ -1,0 +1,20 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "system-metrics-bar contributors"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "Shows the CPU temperature in the panel and the full system breakdown (uptime, CPU, RAM, disk, GPU, network) in a popup, using sysmetrics snapshot",
+        "Description[es]": "Muestra la temperatura de la CPU en el panel y el desglose completo (uptime, CPU, RAM, disco, GPU, red) en un popup, usando sysmetrics snapshot",
+        "Icon": "utilities-system-monitor",
+        "Id": "com.sysmetrics.plasmoid",
+        "License": "MIT",
+        "Name": "Sysmetrics",
+        "Name[es]": "Sysmetrics",
+        "Version": "1.0.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

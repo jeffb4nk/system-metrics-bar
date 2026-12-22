@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+      http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+    <kcfgfile name=""/>
+
+    <group name="General">
+        <entry name="command" type="String">
+            <label>Command that prints the sysmetrics snapshot JSON.</label>
+            <default>sysmetrics snapshot</default>
+        </entry>
+        <entry name="interval" type="Int">
+            <label>Refresh interval in seconds.</label>
+            <default>1</default>
+            <min>1</min>
+            <max>3600</max>
+        </entry>
+        <entry name="cpu_temp_c_th" type="Int">
+            <label>CPU temperature alert threshold in degrees Celsius.</label>
+            <default>80</default>
+            <min>0</min>
+            <max>150</max>
+        </entry>
+    </group>
+</kcfg>

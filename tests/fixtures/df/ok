@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stub de `df -P -k <mount>`: caso canónico (disco raíz al 22 %).
+# total=50000000 KiB (47.7G)  used=11000000 KiB (10.5G)  pct=22
+cat <<'TABLE'
+Filesystem     1024-blocks     Used Available Capacity Mounted on
+/dev/nvme0n1p1   50000000 11000000  39000000      22% /
+TABLE

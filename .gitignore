@@ -1,0 +1,9 @@
+# Temporales y copias de seguridad
+*.tmp
+*.tmp.*
+*.bak
+*.orig
+*.rej
+*~
+*.swp
+.DS_Store

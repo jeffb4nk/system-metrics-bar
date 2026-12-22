@@ -1,0 +1,23 @@
+# system-metrics-bar — configuración (opcional; todo tiene default)
+# Copia este archivo a ~/.config/system-metrics-bar/config y ajusta.
+
+[general]
+interval=1
+template=CPU {cpu} {cpu_temp} | RAM {ram} | DISK {disk} | GPU {gpu_temp} {gpu_use} {gpu_fan} | NET {net} | UP {uptime}
+short_template=CPU {cpu} | RAM {ram} | NET {net}
+separator=|
+
+[metrics]
+disk_mount=/
+net_interface=auto
+
+[sensors]
+# Listas separadas por coma; se busca /sys/class/hwmon/*/name
+cpu_hwmon=k10temp,coretemp,zenpower,cpu_thermal,soc_thermal
+gpu_hwmon=nouveau,amdgpu,nvidia,radeon
+
+[thresholds]
+cpu_percent=80
+ram_percent=90
+disk_percent=90
+gpu_temp_c=80
