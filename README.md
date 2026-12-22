@@ -3,8 +3,16 @@
 Backend portable para mostrar métricas del sistema en la barra de tu escritorio.
 Es un único script POSIX `sh` (`sysmetrics`) que lee `/proc` y `/sys` (más `df`
 para discos) y entrega la salida en el formato que espera cada barra:
-KDE Plasma (widget *Command Output*), waybar, polybar, i3blocks, xfce4-genmon
-y texto plano.
+KDE Plasma (plasmoid propio **Sysmetrics**), waybar, polybar, i3blocks,
+xfce4-genmon y texto plano.
+
+En KDE Plasma 6 el repo incluye además el plasmoid **Sysmetrics** (`plasmoid/`,
+id `com.sysmetrics.plasmoid`): en el panel inferior muestra solo la
+**temperatura del CPU** (`40°C`, o `n/d` si no hay sensor; en rojo y negrita si
+supera el umbral) y, al hacer clic, un popup nativo con el **desglose completo**
+(Uptime, CPU %/temp, RAM, Disco `/`, GPU temp/uso/fan, Red ↓/↑) leído de
+`sysmetrics snapshot`. Se instala con `kpackagetool6` (ver
+[Instalación del plasmoid](#instalación-del-plasmoid-kde-plasma-6)).
 
 Sustituye a conky en un escritorio Linux sin daemons, sin root, sin compilación y
 sin dependencias que no vengan en cualquier distro.
@@ -24,6 +32,7 @@ CPU 4% 32°C | RAM 10.7G/31.2G (34%) | DISK 92.2G/457.4G (20%) | GPU 28°C n/d 5
 - [Qué no incluye](#qué-no-incluye)
 - [Requerimientos](#requerimientos)
 - [Instalación](#instalación)
+- [Instalación del plasmoid (KDE Plasma 6)](#instalación-del-plasmoid-kde-plasma-6)
 - [Desinstalación](#desinstalación)
 - [Uso (CLI)](#uso-cli)
 - [Configuración](#configuración)
@@ -75,12 +84,19 @@ Notas:
   soportados.
 - **Barras fuera de v1**: tint2, lxpanel y GNOME (Argos/Executor). `detect` las
   reporta como `line (no soportado en v1)`.
-- Applet QML propio para Plasma (se usa el widget *Command Output*).
 - Gráficos/históricos, alertas, notificaciones y telemetría remota.
-- Instalar o configurar tu barra/panel: lo haces tú siguiendo
-  [docs/INSTALL-bars.md](docs/INSTALL-bars.md).
+- Instalar o configurar tu barra/panel: el plasmoid se instala con
+  `kpackagetool6` y se añade al panel a mano; el resto de barras (waybar,
+  polybar, i3blocks, xfce4-genmon) las configuras tú siguiendo
+  [docs/INSTALL-bars.md](docs/INSTALL-bars.md). `install.sh` no toca el panel
+  ni los widgets.
 - La desinstalación **no toca** el panel, los widgets, el autostart
   (`conky.desktop`) ni las configuraciones de barras.
+
+> El plasmoid **Sysmetrics** (`plasmoid/`) es la integración de KDE Plasma 6:
+> panel = temperatura del CPU; clic = popup con el desglose completo desde
+> `sysmetrics snapshot`. El widget *Command Output* queda como alternativa
+> (muestra la línea `sysmetrics line` completa en el panel).
 
 ## Requerimientos
 
@@ -128,6 +144,83 @@ sysmetrics --check
 Códigos de salida de `install.sh`: `0` éxito, `1` error de escritura o `HOME`
 sin definir, `2` opción desconocida o `--purge` sin `--uninstall`.
 
+## Instalación del plasmoid (KDE Plasma 6)
+
+El plasmoid **Sysmetrics** vive en `plasmoid/` (id `com.sysmetrics.plasmoid`,
+API Plasma 6.0+, licencia MIT). Requiere `sysmetrics` instalado en
+`~/.local/bin/sysmetrics` (paso anterior) y `kpackagetool6` (viene con
+`plasma-workspace`/`kpackagetool6` en Plasma 6).
+
+1. **Instalar el plasmoid** desde la raíz del repo:
+
+   ```sh
+   kpackagetool6 --type Plasma/Applet --install plasmoid/
+   # si ya estaba instalado y quieres actualizarlo:
+   kpackagetool6 --type Plasma/Applet --upgrade plasmoid/
+   ```
+
+   Queda en `~/.local/share/plasma/plasmoids/com.sysmetrics.plasmoid/` y se
+   puede listar con `kpackagetool6 --type Plasma/Applet --list | grep sysmetrics`.
+
+2. **Añadirlo al panel**: clic derecho en el panel inferior → **Añadir
+   widgets** → busca **Sysmetrics** → añádelo (o clic derecho → **Entrar en
+   modo edición** → **Añadir widgets**). Si antes tenías el widget *Command
+   Output* con `sysmetrics line`, puedes quitarlo.
+
+3. **Configurarlo (opcional)**: clic derecho sobre el widget → **Configurar
+   Sysmetrics…**. Pestaña **General**:
+
+   | Ajuste | Clave (`main.xml`) | Default | Descripción |
+   |---|---|---|---|
+   | Command | `command` | `sysmetrics snapshot` | Comando que imprime el JSON de `snapshot`. Si el panel (plasmashell) no hereda tu `PATH`, usa la ruta absoluta `~/.local/bin/sysmetrics snapshot` (expandida: `/home/<usuario>/.local/bin/sysmetrics snapshot`). |
+   | Refresh interval (s) | `interval` | `1` | Segundos entre ejecuciones (1–3600). |
+   | CPU temp alert (°C) | `cpu_temp_c_th` | `80` | Umbral local del plasmoid: si `cpu_temp_c` ≥ umbral se muestra en rojo y negrita. |
+
+   La configuración del plasmoid es propia y **independiente** del INI
+   `~/.config/system-metrics-bar/config` (que sí afecta a `snapshot`:
+   sensores, `disk_mount`, `net_interface`, umbrales de `class`).
+
+4. **Qué se ve**:
+   - **En el panel**: solo la temperatura del CPU como texto (p. ej. `40°C`;
+     `n/d` si no hay sensor). Se refresca cada `interval` segundos. Si
+     `cpu_temp_c >= cpu_temp_c_th` (o el snapshot trae `"class":"warning"`),
+     el texto se pinta en color negativo y **negrita**.
+   - **Al hacer clic**: popup nativo de Plasma con el desglose completo desde
+     `sysmetrics snapshot` — **Uptime**, **CPU** (% · temp), **RAM**
+     (usada/total/%), **Disco `/`** (usada/total/%), **GPU** (temp · uso ·
+     fan; se omite si `gpu_present` es `false`) y **Red** (↓/↑ con la interfaz).
+     Los valores que superan su umbral se resaltan. Se cierra al hacer clic
+     fuera o con Esc.
+   - Si `sysmetrics` falla o no responde, el popup lo indica (`sysmetrics
+     falló` + detalle) sin romper el panel.
+
+Archivos del plasmoid:
+
+```text
+plasmoid/
+├── metadata.json                 # KPlugin: Id com.sysmetrics.plasmoid, Name Sysmetrics, Plasma 6
+└── contents/
+    ├── config/
+    │   ├── main.xml              # kcfg: command, interval, cpu_temp_c_th
+    │   └── config.qml            # ConfigModel → pestaña General
+    └── ui/
+        ├── main.qml              # PlasmoidItem: compactRepresentation (temp) + fullRepresentation (popup)
+        └── configGeneral.qml     # página de configuración (Kirigami.FormLayout)
+```
+
+Notas:
+
+- El popup usa un `ColumnLayout` directo (sin `ScrollView`); así no aparece el
+  aviso QML de *ScrollView* en Plasma 6.
+- El plasmoid ejecuta el comando del ajuste `command` (one-shot) en cada tick
+  con `P5Support.DataSource` y un `Timer`; no uses `--watch` en el campo
+  `command`.
+- Tras `--upgrade`, si el panel no recarga el widget, quítalo y vuelve a
+  añadirlo (o reinicia `plasmashell` desde una TTY: `kquitapp6 plasmashell &&
+  kstart plasmashell`).
+- Para quitarlo: clic derecho sobre el widget → **Quitar**, y
+  `kpackagetool6 --type Plasma/Applet --uninstall com.sysmetrics.plasmoid`.
+
 ## Desinstalación
 
 ```sh
@@ -147,7 +240,9 @@ sin definir, `2` opción desconocida o `--purge` sin `--uninstall`.
 - No toca el panel, los widgets, `~/.config/autostart/` (incluido
   `conky.desktop`) ni las configuraciones de barras; tampoco hace `kill` de
   procesos.
-- Tras desinstalar, retira **manualmente** el widget o módulo de tu barra. Los
+- Tras desinstalar, retira **manualmente** el widget o módulo de tu barra. Para
+  el plasmoid KDE: clic derecho sobre **Sysmetrics** → **Quitar** y
+  `kpackagetool6 --type Plasma/Applet --uninstall com.sysmetrics.plasmoid`. Los
   pasos por barra están en
   [docs/INSTALL-bars.md § Desinstalación](docs/INSTALL-bars.md#desinstalación).
 
@@ -261,8 +356,13 @@ Detección de barras:
 
 ```console
 $ sysmetrics detect
-plasmashell (pid 2704) -> sysmetrics line (widget Command Output)
+plasmashell (pid 2704) -> sysmetrics line (widget Command Output; en KDE el plasmoid Sysmetrics usa `sysmetrics snapshot`)
 ```
+
+> `detect` no conoce el plasmoid: sugiere `line (widget Command Output)` para
+> `plasmashell`. En KDE la integración recomendada es el plasmoid **Sysmetrics**
+> (ver [Instalación del plasmoid](#instalación-del-plasmoid-kde-plasma-6)),
+> que consume `sysmetrics snapshot`.
 
 Modo continuo (para barras que leen stdout en streaming):
 
@@ -365,7 +465,8 @@ Resumen:
 
 | Barra | Comando | Extra |
 |---|---|---|
-| KDE Plasma (widget *Command Output*) | `~/.local/bin/sysmetrics line` | Intervalo `1` s; quitar conky del autostart manualmente. |
+| KDE Plasma 6 (plasmoid **Sysmetrics**) | `sysmetrics snapshot` (ajuste `command` del plasmoid; ver [Instalación del plasmoid](#instalación-del-plasmoid-kde-plasma-6)) | Panel: `40°C` (rojo/negrita si ≥ `cpu_temp_c_th`); clic: popup con el desglose. `kpackagetool6 --type Plasma/Applet --install plasmoid/`. |
+| KDE Plasma (widget *Command Output*, alternativa) | `~/.local/bin/sysmetrics line` | Intervalo `1` s; muestra la línea completa como texto; sin color por umbral. |
 | waybar | `~/.local/bin/sysmetrics waybar` | Módulo `custom/sysmetrics`, `"return-type": "json"`, `"interval": 1`. |
 | polybar | `~/.local/bin/sysmetrics polybar` | `[module/sysmetrics]` `type = custom/script`, `interval = 1`. |
 | i3blocks | `~/.local/bin/sysmetrics i3blocks` | Bloque `interval=1` (3 líneas: full_text/short_text/color). |
@@ -376,6 +477,7 @@ Flujo de una invocación:
 ```mermaid
 flowchart LR
     BAR["Barra: KDE · waybar · polybar · i3blocks · xfce"] -->|"sysmetrics SUBCMD"| CLI["sysmetrics (POSIX sh)"]
+    PLAS["Plasmoid Sysmetrics (KDE Plasma 6): panel temp CPU + popup"] -->|"sysmetrics snapshot"| CLI
     CLI --> CFG["config INI: ~/.config/system-metrics-bar/config"]
     CLI --> PROC["/proc: stat · meminfo · uptime · net/route · */comm"]
     CLI --> SYS["/sys: class/hwmon · class/net · class/drm"]
@@ -399,6 +501,15 @@ system-metrics-bar/
 ├── docs/
 │   ├── system-metrics-bar.spec.md   # spec y plan (decisiones, contratos, cierre)
 │   └── INSTALL-bars.md              # integración por barra + desinstalación
+├── plasmoid/                  # applet KDE Plasma 6 "Sysmetrics" (id com.sysmetrics.plasmoid)
+│   ├── metadata.json          # KPlugin: Id, Name, Version 1.0.0, API Plasma 6.0
+│   └── contents/
+│       ├── config/
+│       │   ├── main.xml       # kcfg: command, interval, cpu_temp_c_th
+│       │   └── config.qml     # ConfigModel → pestaña General
+│       └── ui/
+│           ├── main.qml       # panel: temp CPU · clic: popup con desglose (sysmetrics snapshot)
+│           └── configGeneral.qml  # página de configuración del widget
 └── tests/
     ├── README.md              # contrato de fixtures y cómo ejecutar la suite
     ├── run.sh                 # arnés de pruebas (POSIX sh)
@@ -456,10 +567,37 @@ Otras consideraciones de diseño:
 - Invocaciones concurrentes de `sysmetrics` pueden pisar el estado entre sí
   (la escritura es atómica, pero es un único archivo por métrica). Las barras
   invocan secuencialmente, así que es aceptable.
-- El widget *Command Output* de KDE no admite color por umbral: `class=warning`
-  solo se aprovecha en waybar, polybar e i3blocks.
+- El plasmoid **Sysmetrics** solo muestra la temperatura del CPU en el panel y
+  el desglose en su popup; no muestra la línea completa en el panel (para eso
+  está el widget *Command Output*, que no admite color por umbral). El color
+  por umbral en KDE lo aplica el plasmoid sobre la temperatura (rojo/negrita si
+  ≥ `cpu_temp_c_th` o `class=warning`) y sobre las filas del popup; en waybar,
+  polybar e i3blocks se aprovecha `class=warning`.
+- El plasmoid resuelve `command` con el `PATH` de `plasmashell`; si el panel
+  no hereda `~/.local/bin`, configura la ruta absoluta en su ajuste `command`.
 
 ## Estado del proyecto y changelog
+
+**Post-pipeline — plasmoid KDE Sysmetrics (2026-12-22)**
+
+- **Plasmoid KDE Plasma 6** (`plasmoid/`, id `com.sysmetrics.plasmoid`, nombre
+  visible **Sysmetrics**, versión 1.0.0): añadido al repo e instalado en el
+  panel del usuario (`kpackagetool6 --type Plasma/Applet --install plasmoid/`),
+  sustituyendo al widget *Command Output*.
+  - Panel inferior: **solo temperatura del CPU** (`40°C` / `n/d`), refresco
+    cada 1 s; rojo y negrita si `cpu_temp_c >= cpu_temp_c_th` (default 80) o
+    `class=warning`.
+  - Clic: popup nativo de Plasma con **Uptime, CPU %/temp, RAM
+    usada/total/%, Disco `/`, GPU temp/uso/fan, Red ↓/↑** desde
+    `sysmetrics snapshot`; se cierra al hacer clic fuera.
+  - Configuración propia (`contents/config/main.xml`, `configGeneral.qml`):
+    `command` (default `sysmetrics snapshot`), `interval` (1), `cpu_temp_c_th`
+    (80).
+  - `ColumnLayout` directo en el popup (sin `ScrollView`) para eliminar el
+    aviso QML.
+  - Documentado en [Instalación del plasmoid](#instalación-del-plasmoid-kde-plasma-6)
+    y [docs/INSTALL-bars.md](docs/INSTALL-bars.md) (KDE Plasma: plasmoid como
+    método principal, *Command Output* como alternativa).
 
 **v1.0.0 — 2026-12-22 — cerrado (F6 @Docs)**
 
@@ -482,8 +620,8 @@ Otras consideraciones de diseño:
 - **Post-pipeline (docs)**: licencia **MIT** añadida (`LICENSE`, año 2026,
   titular `system-metrics-bar contributors`); sección de licencia del README y
   referencia del spec actualizadas.
-- **Pendiente**: validación visual de la línea en el panel KDE por el usuario
-  (SC-10; el agente no toca la UI).
+- **SC-10 (KDE)**: cubierto por el plasmoid **Sysmetrics** (validado
+  visualmente por el usuario: `40°C` en el panel y popup con el desglose).
 
 ## Licencia
 

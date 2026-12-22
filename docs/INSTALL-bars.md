@@ -12,7 +12,8 @@ Guía para conectar `sysmetrics` a tu barra o panel. Aplica a la **v1.0.0**.
 Contenido:
 
 - [Antes de empezar](#antes-de-empezar)
-- [KDE Plasma (Kubuntu 26.04 / Plasma 6): Command Output + retiro de conky](#kde-plasma-kubuntu-2604--plasma-6-command-output--retiro-de-conky)
+- [KDE Plasma 6 (Kubuntu 26.04): plasmoid Sysmetrics + retiro de conky](#kde-plasma-6-kubuntu-2604-plasmoid-sysmetrics--retiro-de-conky)
+  - [Alternativa: widget Command Output](#alternativa-widget-command-output)
 - [waybar](#waybar)
 - [polybar](#polybar)
 - [i3blocks](#i3blocks)
@@ -47,57 +48,145 @@ CPU 4% 32°C | RAM 10.7G/31.2G (34%) | DISK 92.2G/457.4G (20%) | GPU 28°C n/d 5
 
 ---
 
-## KDE Plasma (Kubuntu 26.04 / Plasma 6): Command Output + retiro de conky
+## KDE Plasma 6 (Kubuntu 26.04): plasmoid Sysmetrics + retiro de conky
 
 > Pasos pensados para actuar desde las preferencias del escritorio y el panel
 > (sin editar archivos de UI). Tómate tu tiempo: el agente no toca la UI del
 > escritorio.
 
-### 1. Añadir el widget Command Output al panel inferior
+El repo incluye un **plasmoid propio** para KDE Plasma 6: **Sysmetrics**
+(`plasmoid/`, id `com.sysmetrics.plasmoid`, licencia MIT). Es el método
+recomendado para KDE:
+
+- **En el panel inferior** muestra **solo la temperatura del CPU** como texto
+  (p. ej. `40°C`; `n/d` si no hay sensor). Se refresca cada segundo y se pone
+  **rojo y en negrita** si la temperatura alcanza el umbral `cpu_temp_c_th`
+  (default `80`) o si el snapshot trae `"class":"warning"`.
+- **Al hacer clic** abre un popup nativo de Plasma con el desglose completo
+  leído de `sysmetrics snapshot`: **Uptime**, **CPU** (% · temp), **RAM**
+  (usada/total/%), **Disco `/`** (usada/total/%), **GPU** (temp · uso · fan;
+  se omite si no hay GPU) y **Red** (↓/↑ con la interfaz). Los valores que
+  superan su umbral se resaltan. El popup se cierra al hacer clic fuera.
+
+Requisitos: `sysmetrics` instalado (paso *Antes de empezar*) y
+`kpackagetool6` (viene con `plasma-workspace` en Plasma 6).
+
+### 1. Instalar el plasmoid
+
+Desde la raíz del repo:
+
+```sh
+kpackagetool6 --type Plasma/Applet --install plasmoid/
+```
+
+- Si ya lo tenías instalado y cambió el código, actualiza con `--upgrade`:
+
+  ```sh
+  kpackagetool6 --type Plasma/Applet --upgrade plasmoid/
+  ```
+
+- Se instala en `~/.local/share/plasma/plasmoids/com.sysmetrics.plasmoid/`.
+  Compruébalo con:
+
+  ```sh
+  kpackagetool6 --type Plasma/Applet --list | grep sysmetrics
+  ```
+
+- No hace falta root: es una instalación por usuario.
+
+### 2. Añadir el widget Sysmetrics al panel
 
 1. Clic derecho sobre el panel inferior → **Entrar en modo edición**
    (o activa el modo edición desde el menú de escritorio).
 2. Pulsa **Añadir widgets** (botón `+` del panel o del escritorio).
-3. Busca **Command Output** (en algunas traducciones aparece como
-   *Salida de comando*; id del widget: `org.kde.plasma.commandoutput`).
-   - Si no aparece en la lista, en Kubuntu suele venir con el escritorio
-     Plasma (`plasma-workspace`); en otras distros puede requerir instalar el
-     widget *Command Output* desde Discover/Ajustes de software.
-   - Alternativa si no quieres el widget: el widget **System Monitor** de KDE
-     muestra gráficas/valores propios, pero no usa el formato de `sysmetrics`.
+3. Busca **Sysmetrics** (id `com.sysmetrics.plasmoid`, categoría *Información
+   del sistema*).
 4. Arrástralo al panel (zona derecha, al lado del reloj/bandeja).
 5. Pulsa **Cerrar edición** (o **Añadir** / Esc).
 
-### 2. Configurar el widget
+Si antes usabas el widget **Command Output** con `sysmetrics line`, puedes
+quitarlo: el plasmoid lo sustituye (ver [Alternativa](#alternativa-widget-command-output)).
 
-1. Clic derecho sobre el widget → **Configurar Command Output...**
+### 3. Configurar el plasmoid (opcional)
+
+1. Clic derecho sobre el widget **Sysmetrics** → **Configurar Sysmetrics…**
    (también se abre con el botón de configuración que aparece al pasar el
    ratón en modo edición).
-2. Rellena:
+2. Pestaña **General**:
+
+   | Ajuste en la UI | Clave (`contents/config/main.xml`) | Default | Descripción |
+   |---|---|---|---|
+   | Command | `command` | `sysmetrics snapshot` | Comando que imprime el JSON de `sysmetrics snapshot`. Si el panel (`plasmashell`) no hereda tu `PATH`, usa la **ruta absoluta**: `/home/<usuario>/.local/bin/sysmetrics snapshot`. |
+   | Refresh interval (s) | `interval` | `1` | Segundos entre refrescos (`1`–`3600`). |
+   | CPU temp alert (°C) | `cpu_temp_c_th` | `80` | Umbral local del plasmoid para pintar la temperatura en rojo/negrita (`0`–`150`). |
+
+3. Aplica (**Aplicar** / **OK**).
+
+Notas:
+
+- La configuración del plasmoid es **propia e independiente** del INI
+  `~/.config/system-metrics-bar/config`. El INI sigue afectando a lo que el
+  plasmoid muestra (sensores, `disk_mount`, `net_interface` y umbrales de
+  `class`), porque el plasmoid ejecuta `sysmetrics snapshot`.
+- El plasmoid ejecuta el comando (one-shot) cada *interval*; **no** uses
+  `--watch` en el campo `command`.
+- El popup usa un `ColumnLayout` directo (sin `ScrollView`), para evitar el
+  aviso QML de *ScrollView* en Plasma 6.
+
+### 4. Qué deberías ver (validación manual)
+
+- **Panel**: `40°C` (o el valor de tu CPU; `n/d` si no hay sensor hwmon de
+  CPU). Debe cambiar con la carga y refrescarse cada segundo.
+- **Clic en el widget**: popup con Uptime, CPU (`% · °C`), RAM
+  (`usada/total (%)`), Disco `/` (`usada/total (%)`), GPU (`°C · uso · fan`) y
+  Red (`↓ ↓/s ↑ ↑/s`), con la interfaz de red entre paréntesis. Se cierra al
+  hacer clic fuera.
+- Si `sysmetrics` falla o no responde, el popup muestra `sysmetrics falló` y
+  el detalle; el panel queda en `n/d`.
+
+Checklist (manual):
+
+- [ ] El panel muestra la temperatura del CPU (`NN°C`).
+- [ ] Al hacer clic, el popup muestra el desglose completo (uptime, CPU, RAM,
+      disco, GPU, red).
+- [ ] Los valores cambian cada segundo (CPU temp/%, red, RAM).
+- [ ] Con `cpu_temp_c_th` bajo (p. ej. `30`), la temperatura se pinta en rojo
+      y negrita y vuelve a normal al bajarlo de nuevo.
+- [ ] `sysmetrics --check` imprime `result: OK` y los mismos sensores/interfaz
+      que se ven en el popup.
+- [ ] Tras cerrar sesión y volver a entrar, el plasmoid sigue en el panel y no
+      reaparece conky.
+
+### Alternativa: widget Command Output
+
+Si prefieres ver la **línea completa como texto** en el panel (en lugar de la
+temperatura + popup), puedes usar el widget *Command Output* de Plasma
+(id `org.kde.plasma.commandoutput`; en algunas traducciones *Salida de
+comando*). Pasos:
+
+1. Clic derecho en el panel → **Entrar en modo edición** → **Añadir widgets** →
+   busca **Command Output** → arrástralo al panel → **Cerrar edición**.
+2. Clic derecho sobre el widget → **Configurar Command Output...**:
    - **Command / Comando**:
      ```text
      /home/<usuario>/.local/bin/sysmetrics line
      ```
-     (o `~/.local/bin/sysmetrics line` si tu Plasma expande `~` en ese campo;
-     con ruta absoluta te aseguras de no depender del `PATH` del widget).
+     (usa la ruta absoluta para no depender del `PATH` del widget).
    - **Interval / Intervalo**: `1` (segundo).
-   - Opcional: desactiva **Show title / Mostrar título** si quieres ahorrar
-     espacio en el panel.
-3. Aplica (**Aplicar** / **OK**).
+   - Opcional: desactiva **Show title / Mostrar título**.
+3. Aplica (**Aplicar** / **OK**). Se verá:
 
-La barra empezará a mostrar la línea de `sysmetrics line` y se refrescará
-cada segundo. Debe verse algo como:
+   ```text
+   CPU 4% 32°C | RAM 10.7G/31.2G (34%) | DISK 92.2G/457.4G (20%) | GPU 28°C n/d 50% | NET ↓0B/s ↑0B/s | UP 18h 42m
+   ```
 
-```text
-CPU 4% 32°C | RAM 10.7G/31.2G (34%) | DISK 92.2G/457.4G (20%) | GPU 28°C n/d 50% | NET ↓0B/s ↑0B/s | UP 18h 42m
-```
-
-Notas del widget:
+Notas:
 
 - *Command Output* es solo texto: **no** colorea por umbral (`class=warning`
-  no se usa en KDE). Para color por umbral usa waybar, polybar o i3blocks.
+  no se usa ahí). Para color por umbral en KDE usa el plasmoid **Sysmetrics**;
+  en otras barras, waybar, polybar o i3blocks.
 - El widget ejecuta el comando completo cada *Interval*; no uses `--watch`
-  aquí (el propio widget ya hace el refresco periódico).
+  aquí.
 - Si el widget aparece vacío o con error:
   1. copia exactamente el comando configurado en una terminal y comprueba que
      imprime la línea;
@@ -105,10 +194,11 @@ Notas del widget:
      absoluta** `/home/<usuario>/.local/bin/sysmetrics line`;
   3. compara los valores con `sysmetrics --check` (sensores/interfaz).
 
-### 3. Retirar conky (migración desde conky)
+### Retirar conky (migración desde conky)
 
 > `sysmetrics` y `install.sh` **no** tocan conky ni el autostart. Estos pasos
-> son manuales. Hazlo cuando confirme que el widget ya muestra las métricas.
+> son manuales. Hazlo cuando confirmes que el plasmoid (o el widget) ya muestra
+> las métricas.
 
 1. **Cerrar conky si está corriendo**:
    ```sh
@@ -129,24 +219,16 @@ Notas del widget:
      rm ~/.config/autostart/conky.desktop
      ```
 3. **Respaldo/limpieza de los archivos viejos de conky** (opcional, tras
-   comprobar que el widget funciona):
+   comprobar que el plasmoid funciona):
    ```sh
    mv ~/.config/conky ~/.config/conky.bak
    ```
    Archivos que usaba conky en este equipo: `~/.config/conky/conky.conf`,
    `~/.config/conky/reading.sh` y `~/.config/autostart/conky.desktop`.
 4. **Verifica**: cierra sesión y vuelve a entrar (o reinicia). No debe
-   aparecer la ventana flotante de conky y sí la línea de `sysmetrics` en el
+   aparecer la ventana flotante de conky y sí el widget de `sysmetrics` en el
    panel. Si vuelve a aparecer conky, revisa que no quede otro lanzador en
    autostart (`~/.config/autostart/`, `~/.config/plasma-workspace/env/`).
-
-### 4. Checklist de validación (manual)
-
-- [ ] El widget muestra la línea con CPU, temp CPU, RAM, disco, GPU y red.
-- [ ] Los valores cambian cada segundo (CPU, red, RAM).
-- [ ] `sysmetrics --check` imprime `result: OK` y los mismos sensores/interfaz
-      que se ven en el panel.
-- [ ] Tras cerrar sesión, no reaparece conky y el widget sigue funcionando.
 
 ---
 
@@ -271,9 +353,16 @@ instalado en Xfce; si no, instálalo desde el gestor de paquetes de tu distro).
    - Consulta `./install.sh --help` para el resumen.
 
 2. **Retira manualmente la integración de la barra** (el script no lo hace):
-   - **KDE Plasma**: clic derecho en el widget → *Quitar* (o modo edición →
-     quitar el widget del panel). El widget mostrará vacío/error si el binario
-     ya no existe; por eso conviene quitarlo justo después.
+   - **KDE Plasma 6 (plasmoid Sysmetrics)**: clic derecho en el widget
+     **Sysmetrics** → *Quitar* (o modo edición → quitar el widget del panel), y
+     desinstala el plasmoid:
+     ```sh
+     kpackagetool6 --type Plasma/Applet --uninstall com.sysmetrics.plasmoid
+     ```
+     El widget mostrará `sysmetrics falló` / `n/d` si el binario ya no existe;
+     por eso conviene quitarlo justo después.
+   - **KDE Plasma (widget Command Output, alternativa)**: clic derecho en el
+     widget → *Quitar* (o modo edición → quitar el widget del panel).
    - **waybar**: elimina el bloque `"custom/sysmetrics"` de
      `~/.config/waybar/config.jsonc` y quita `"custom/sysmetrics"` de
      `modules-left`/`modules-center`/`modules-right`; si añadiste estilos en
@@ -329,3 +418,8 @@ Problemas frecuentes:
 | `--check` termina con `1` y `estado ... NO escribible` | El dir de estado no se puede escribir | Revisa `${XDG_RUNTIME_DIR:-/tmp}/sysmetrics-$(id -u)`; usa `SYSMB_STATE_DIR` a un dir escribible |
 | `warning:` en la salida de `--check` | Línea malformada o clave desconocida en la config | Corrige el INI; las claves válidas están en [README § Configuración](../README.md#configuración) |
 | El widget de KDE no se refresca | *Interval* del widget a 0 o muy alto, o comando con error | Revisa la configuración del widget y prueba el comando en una terminal |
+| El plasmoid Sysmetrics muestra `n/d` y el popup `sysmetrics falló` | `plasmashell` no hereda `~/.local/bin` en su `PATH` o el binario no está instalado | Pon la ruta absoluta en *Configurar Sysmetrics… → Command*: `/home/<usuario>/.local/bin/sysmetrics snapshot`; verifica con `sysmetrics --check` |
+| El plasmoid no aparece en *Añadir widgets* | No se instaló o `plasmashell` no recargó los paquetes | `kpackagetool6 --type Plasma/Applet --list | grep sysmetrics`; si falta, reinstala con `--install plasmoid/`; si ya estaba, quita y vuelve a añadir el widget (o reinicia `plasmashell`) |
+| `kpackagetool6 --install` falla con «already exists» | El plasmoid ya estaba instalado | Usa `kpackagetool6 --type Plasma/Applet --upgrade plasmoid/` |
+| El popup del plasmoid sale vacío o muy pequeño | Aún no ha llegado el primer `snapshot` o el comando devolvió error | Espera un tick (1 s); si persiste, revisa el campo *Command* y ejecuta ese comando en una terminal |
+| Tras desinstalar el plasmoid queda el widget huérfano en el panel | Se desinstaló el paquete sin quitar el widget | Clic derecho → *Quitar* (o modo edición y elimínalo) |

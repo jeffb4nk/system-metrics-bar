@@ -1,6 +1,7 @@
 # system-metrics-bar — Specification & Plan
 
 > **Estado**: Implementado y verificado — **v1.0.0** (F5 @QA PASSED; cierre F6 @Docs). Ver **Anexo C**.
+> **Post-v1.0.0 (2026-12-22)**: se añadió el plasmoid KDE Plasma 6 **Sysmetrics** (`plasmoid/`, id `com.sysmetrics.plasmoid`), que sustituye al widget *Command Output* como integración recomendada en KDE. Ver **Anexo D**.
 > **Fecha**: 2026-12-22
 > **Repo**: `/home/red/Desktop/system-metrics-bar/` (decisión explícita del usuario: código y docs juntos en el repo; se subirá luego a GitHub)
 > **Sustituye a**: conky (`~/.config/conky/conky.conf`, `~/.config/conky/reading.sh`, `~/.config/autostart/conky.desktop`)
@@ -13,14 +14,15 @@
 
 **Why**: El usuario quiere eliminar conky por completo y ver las mismas métricas de sistema en su barra inferior, pero con algo que no dependa de un solo escritorio/barra ni de binarios que no existan en todas las distros.
 
-**What**: Un backend portable (`sysmetrics`, script POSIX sh) que lee métricas de `/proc` y `/sys` (más `df` para discos) y las renderiza en el formato que espera cada barra (KDE Command Output, waybar, polybar, i3blocks, xfce4 genmon, texto plano), con degradación elegante a `n/d` cuando falta un sensor.
+**What**: Un backend portable (`sysmetrics`, script POSIX sh) que lee métricas de `/proc` y `/sys` (más `df` para discos) y las renderiza en el formato que espera cada barra (KDE Plasma 6 vía plasmoid propio **Sysmetrics** o, como alternativa, el widget Command Output; waybar, polybar, i3blocks, xfce4 genmon, texto plano), con degradación elegante a `n/d` cuando falta un sensor.
 
 **Scope (IN)**:
 - Linux únicamente. Lectura de `/proc` y `/sys`; sin daemons, sin compilación, sin root.
 - Métricas aprobadas: **Uptime, CPU %, CPU Temp, RAM (usada/total/%), Disco (`/` por defecto, configurable) (usado/total/%), GPU Temp, GPU uso %, GPU Fan %, Red (interfaz auto, bajada/subida actuales)**.
 - Un CLI `sysmetrics` con subcomandos adaptadores: `line`, `snapshot`, `waybar`, `i3blocks`, `polybar`, `xfce`, `detect`, `--check`, `--watch N`.
 - Config INI portable en `~/.config/system-metrics-bar/config`.
-- v1 barras: **KDE Plasma (widget "Command Output" ejecutando `sysmetrics line`), waybar, polybar, i3blocks, xfce4 genmon**.
+- v1 barras: **KDE Plasma 6 (plasmoid propio "Sysmetrics" — panel: temperatura CPU; clic: popup con el desglose desde `sysmetrics snapshot`; alternativa: widget Command Output con `sysmetrics line`), waybar, polybar, i3blocks, xfce4 genmon**.
+- Plasmoid KDE (`plasmoid/`): añadido post-v1.0.0 (Anexo D). Configuración propia (`command`, `interval`, `cpu_temp_c_th`), instalación con `kpackagetool6`. `install.sh` no lo instala ni toca el panel.
 - Migración: la guía indica quitar `conky.desktop` del autostart (lo hace el usuario manualmente).
 - **Instalación y desinstalación**: `install.sh` (copia el script a `~/.local/bin` y crea config inicial si no existe) y `install.sh --uninstall` (retira el binario y el estado; **conserva la config**) / `install.sh --uninstall --purge` (retira también la config). Ver FR-30..FR-32.
 
@@ -28,14 +30,14 @@
 - **OS y VCore**: excluidos por pedido explícito (conky los mostraba; no se reemplazan).
 - macOS / BSD / Windows. WSL no soportado oficialmente.
 - tint2, lxpanel y GNOME (Argos/Executor) quedan para v2.
-- Applet QML propio para Plasma: descartado (se usa el widget Command Output).
+- Applet QML propio para Plasma: inicialmente descartado (D11, se usaba el widget Command Output); **post-v1.0.0 se implementó** el plasmoid `com.sysmetrics.plasmoid` (Anexo D) y pasó a ser la integración recomendada en KDE, con *Command Output* como alternativa.
 - Charts/históricos, alertas, notificaciones, telemetría remota.
 - Instalar o configurar las barras por el usuario; no se toca la UI ni el panel.
 - La desinstalación **no** toca panel, widgets, configs de barras ni el autostart (ni `conky.desktop`): eso es manual del usuario.
 
 ### 2. User Stories
 
-- **US-1** `Como usuario de KDE Plasma, quiero ver las métricas en mi panel inferior con el widget Command Output, para no volver a tener conky flotando en el escritorio.`
+- **US-1** `Como usuario de KDE Plasma, quiero ver las métricas en mi panel inferior con el widget Command Output, para no volver a tener conky flotando en el escritorio.` (cubierta en KDE por el plasmoid **Sysmetrics**, Anexo D: temperatura CPU en el panel y desglose en popup; *Command Output* queda como alternativa).
 - **US-2** `Como usuario de waybar/polybar/i3blocks/xfce4-panel en otra distro, quiero que sysmetrics emita el formato que mi barra consume, para reutilizar el mismo backend sin reescribirlo.`
 - **US-3** `Como usuario con otra GPU (nouveau, amdgpu, nvidia) o sin GPU, quiero que las métricas ausentes muestren n/d en vez de romper la barra, para que la salida siga siendo válida en cualquier máquina.`
 - **US-4** `Como usuario, quiero configurar intervalo, plantilla, sensores y umbrales en un archivo INI, para ajustar la barra sin editar el script.`
@@ -101,7 +103,7 @@ Todas verificables por tests con fixtures (`SYS_ROOT`, `PROC_ROOT`, `SYSMB_DF`, 
 - **Performance**: un tick one-shot `< 50 ms` en la máquina del usuario; `--watch 1` con consumo CPU `< 1 %` (medido en `/proc/<pid>/stat`).
 - **Portabilidad**: Linux con `/proc` y `/sys` montados; funciona en distros con solo `sh`+`awk` (Alpine/BusyBox ash, Debian/dash, Arch/bash). Resolución de sensores por `hwmon name` (no por número de hwmon, que cambia de equipo a equipo).
 - **Integración**:
-  - KDE Plasma 6 (Kubuntu 26.04): widget **Command Output** ejecutando `sysmetrics line` cada N s (el usuario lo instala/agrega al panel).
+  - KDE Plasma 6 (Kubuntu 26.04): plasmoid **Sysmetrics** (`plasmoid/`, id `com.sysmetrics.plasmoid`) — panel con la temperatura del CPU, popup con el desglose ejecutando `sysmetrics snapshot` cada `interval` (default 1 s); el usuario lo instala con `kpackagetool6 --type Plasma/Applet --install plasmoid/` y lo añade al panel. Alternativa: widget **Command Output** ejecutando `sysmetrics line` cada N s.
   - waybar: módulo `custom/sysmetrics` con `"exec": "sysmetrics waybar"`
   - polybar: `[module/sysmetrics]` `type = custom/script` `exec = sysmetrics polybar`
   - i3blocks: bloque `command=sysmetrics i3blocks` `interval=1`
@@ -119,8 +121,8 @@ Todas verificables por tests con fixtures (`SYS_ROOT`, `PROC_ROOT`, `SYSMB_DF`, 
 - [x] **SC-6** Sin dependencias fuera de `sh`, `awk`, `df`, coreutils.
 - [x] **SC-7** `tests/run.sh` ejecuta y pasa toda la batería de fixtures definida en §11 (≥25 casos).
 - [x] **SC-8** `sysmetrics --check` en la máquina del usuario: detecta `k10temp`, `nouveau`, `enp4s0`, `/`; `result: OK`; exit 0.
-- [x] **SC-9** Guía `docs/INSTALL-bars.md` con: pasos KDE (Command Output + quitar `conky.desktop` del autostart) y snippets waybar/polybar/i3blocks/xfce.
-- [ ] **SC-10** La línea se ve en el panel de KDE del usuario (validación manual del usuario; el agente no toca navegador/UI).
+- [x] **SC-9** Guía `docs/INSTALL-bars.md` con: pasos KDE (plasmoid Sysmetrics — instalación con `kpackagetool6`, añadir al panel, configuración — + alternativa Command Output + quitar `conky.desktop` del autostart) y snippets waybar/polybar/i3blocks/xfce.
+- [x] **SC-10** Las métricas se ven en el panel de KDE del usuario: plasmoid **Sysmetrics** instalado y añadido al panel (validación visual manual del usuario; el agente no toca navegador/UI).
 - [x] **SC-11** `docs/system-metrics-bar.spec.md` (este documento) aprobado por el usuario.
 - [x] **SC-12** `install.sh` instala en un `HOME` temporal (binario + config solo si no existía, idempotente); `install.sh --uninstall` retira binario y estado, conserva la config, es idempotente y no toca panel/autostart/configs de barras; `install.sh --uninstall --purge` retira además la config; `--purge` solo → exit 2. Todo cubierto en `tests/run.sh`.
 
@@ -191,7 +193,15 @@ Todas verificables por tests con fixtures (`SYS_ROOT`, `PROC_ROOT`, `SYSMB_DF`, 
   ├── README.md                  # qué es, uso, config, limitaciones, estado, licencia
   ├── docs/
   │   ├── system-metrics-bar.spec.md   # este documento
-  │   └── INSTALL-bars.md              # integración KDE/waybar/polybar/i3blocks/xfce + retiro de conky + desinstalación
+  │   └── INSTALL-bars.md              # integración KDE (plasmoid)/waybar/polybar/i3blocks/xfce + retiro de conky + desinstalación
+  ├── plasmoid/                  # applet KDE Plasma 6 "Sysmetrics" (id com.sysmetrics.plasmoid)
+  │   ├── metadata.json          # KPlugin: Id, Name, Version 1.0.0, API Plasma 6.0
+  │   └── contents/
+  │       ├── config/main.xml    # kcfg: command, interval, cpu_temp_c_th
+  │       ├── config/config.qml  # ConfigModel → pestaña General
+  │       └── ui/
+  │           ├── main.qml       # panel: temp CPU · clic: popup con desglose (sysmetrics snapshot)
+  │           └── configGeneral.qml  # página de configuración del widget
   └── tests/
       ├── README.md              # contrato de fixtures y cómo ejecutar la suite
       ├── run.sh                 # arnés de pruebas (POSIX sh)
@@ -205,7 +215,7 @@ Todas verificables por tests con fixtures (`SYS_ROOT`, `PROC_ROOT`, `SYSMB_DF`, 
 ```mermaid
 flowchart LR
     subgraph BARRAS["Barras / consumidores"]
-        KDE["KDE Command Output"]
+        KDE["KDE Plasma 6: plasmoid Sysmetrics (snapshot)"]
         WB["waybar"]
         PB["polybar"]
         I3["i3blocks"]
@@ -227,7 +237,7 @@ flowchart LR
         DF["df -P -k"]
     end
 
-    KDE -->|"sysmetrics line"| ARG
+    KDE -->|"sysmetrics snapshot"| ARG
     WB -->|"sysmetrics waybar"| ARG
     PB -->|"sysmetrics polybar"| ARG
     I3 -->|"sysmetrics i3blocks"| ARG
@@ -397,7 +407,7 @@ gpu_temp_c=80
 | **F1 — Núcleo y config** (`@Tester`→`@Build`) | Tests unitarios de fixtures (proc/sys/stubs `df`) y luego `sysmetrics`: skeleton CLI, parser INI + defaults (`general`, `metrics`, `sensors`, `thresholds`), estado atómico, colectores `uptime`, `cpu`, `ram`, `fmt_*`, `line` + `snapshot`, `--help`/`--version`, exit codes | F0 | Media | dash/mawk: prohibido bashismo y awk de gawk → pruebas en ambos si existen; `printf` sin `%` literal en datos |
 | **F2 — Sensores y periféricos** | `discover_hwmon` por nombre; `cpu_temp`, `gpu_temp`, `gpu_fan`, `gpu_use`; `disk` (df, `SYSMB_DF`, mount con espacios); `net` (auto iface, tasas con estado, contadores reiniciados); reglas de `gpu_present`/vacío | F1 | Media | Variabilidad de drivers (nouveau/amdgpu/nvidia) y nombres hwmon → resolver por `name` con override y `--check`; `n/d` nunca falla |
 | **F3 — Adaptadores y diagnóstico** | `waybar`, `i3blocks`, `polybar`, `xfce`, `tooltip_render`, `class_compute` (umbrales), `line_short`, escapes JSON/XML/polybar, `--watch N`, `detect`, `--check` | F1, F2 | Media | Escapes y formato exacto → casos dorados en fixtures; `%` de polybar; tooltip con `\n` JSON y `&#10;` XML |
-| **F4 — Integración, instalación, desinstalación y docs** | `install.sh` (instala: copia a `~/.local/bin`, crea config desde `config.example` solo si no existe; idempotente), `install.sh --uninstall` (retira binario `~/.local/bin/sysmetrics` y estado `$STATE_DIR`; conserva config; no toca panel/autostart/barras; idempotente), `install.sh --uninstall --purge` (retira además la config; `--purge` solo → exit 2), `--help`; `config.example`, `README.md`, `docs/INSTALL-bars.md` (KDE Command Output + retiro `conky.desktop`, waybar, polybar, i3blocks, xfce genmon + cómo desinstalar) | F3 | Baja | Widget Command Output no instalado → pasos documentados; alternativa widget System Monitor en la guía; el usuario instala y valida la UI (el agente no toca UI); borrado accidental de config → `--uninstall` conserva config y solo `--purge` la quita; validar destino antes de borrar (exit 1 sin borrado parcial) |
+| **F4 — Integración, instalación, desinstalación y docs** | `install.sh` (instala: copia a `~/.local/bin`, crea config desde `config.example` solo si no existe; idempotente), `install.sh --uninstall` (retira binario `~/.local/bin/sysmetrics` y estado `$STATE_DIR`; conserva config; no toca panel/autostart/barras; idempotente), `install.sh --uninstall --purge` (retira además la config; `--purge` solo → exit 2), `--help`; `config.example`, `README.md`, `docs/INSTALL-bars.md` (KDE Command Output en F4; post-v1.0.0 plasmoid Sysmetrics + alternativa Command Output + retiro `conky.desktop`, waybar, polybar, i3blocks, xfce genmon + cómo desinstalar) | F3 | Baja | Widget Command Output no instalado → pasos documentados; alternativa widget System Monitor en la guía; el usuario instala y valida la UI (el agente no toca UI); borrado accidental de config → `--uninstall` conserva config y solo `--purge` la quita; validar destino antes de borrar (exit 1 sin borrado parcial) |
 | **F5 — QA y cierre** (`@QA`) | `tests/run.sh` completo (≥25 casos), matriz dash/bash × mawk/gawk, casos sin sensores/GPU/df/iface, `--check` en la máquina real, pruebas de `install.sh` / `--uninstall` / `--uninstall --purge` en `HOME` temporal, medición de tiempo `< 50 ms` y `--watch` `< 1 %` CPU, revisión de deps (SC-6), docs de cierre | F4 | Baja | Falsos positivos por entorno → `--check` comparado manualmente contra conky/htop; verificación final del usuario |
 
 > **Estado de ejecución (2026-12-22)**: F0–F5 completadas; evidencias de QA y decisiones de implementación en el **Anexo C** (abajo).
@@ -448,7 +458,7 @@ Sin `bats` (puede no existir): arnés propio `tests/run.sh` en POSIX sh, determi
 
 **Performance tests**: 50 ejecuciones de `sysmetrics line` → promedio y máx `< 50 ms` (`date +%s%N` o `time`); `--watch 1` durante 10 s midiendo `/proc/<pid>/stat` → CPU `< 1 %`.
 
-**E2E / UI**: manual por el usuario (regla global: el agente no usa navegador ni toca la UI): widget Command Output en el panel KDE mostrando la línea; snippets de las otras barras validados por formato en tests (esas barras no están instaladas en este equipo).
+**E2E / UI**: manual por el usuario (regla global: el agente no usa navegador ni toca la UI): plasmoid **Sysmetrics** en el panel KDE (temperatura del CPU + popup con el desglose); alternativa histórica: widget Command Output mostrando `sysmetrics line`; snippets de las otras barras validados por formato en tests (esas barras no están instaladas en este equipo).
 
 ---
 
@@ -466,15 +476,16 @@ Sin `bats` (puede no existir): arnés propio `tests/run.sh` en POSIX sh, determi
 | D8 | CLI `sysmetrics` con subcomandos adaptadores + `--check` + `--watch` + `detect` |
 | D9 | Config INI en `~/.config/system-metrics-bar/config` |
 | D10 | Seguridad: no aplica (controles mínimos en §9) |
-| D11 | KDE vía widget Command Output (no applet QML) |
+| D11 | KDE vía widget Command Output (no applet QML) — **revisada post-v1.0.0** por D16 (Anexo D): se implementó el plasmoid propio `com.sysmetrics.plasmoid`; *Command Output* queda como alternativa |
 | D12 | v1 barras: KDE + waybar + polybar + i3blocks + xfce4 genmon |
 | D13 | Tests con `SYS_ROOT`/`PROC_ROOT` + fixtures y arnés sh propio |
 | D14 | Código y docs en `/home/red/Desktop/system-metrics-bar/` (override explícito del usuario; fuera de totalnet-docs) |
 | D15 | Desinstalación en `install.sh --uninstall` (no en `sysmetrics`): retira `~/.local/bin/sysmetrics` y `$STATE_DIR`, conserva config; `--uninstall --purge` retira también la config; no toca panel/UI/autostart/barras |
+| D16 | KDE Plasma 6 vía plasmoid propio **Sysmetrics** (`plasmoid/`, id `com.sysmetrics.plasmoid`, Plasma 6): panel = temperatura CPU; clic = popup con desglose desde `sysmetrics snapshot`; config propia (`command`, `interval`, `cpu_temp_c_th`); se instala con `kpackagetool6 --type Plasma/Applet --install plasmoid/`; el usuario lo añade/configura desde el panel |
 
 ## Anexo B — Guía rápida de integración por barra (resumen; detalle en `docs/INSTALL-bars.md`)
 
-- **KDE Plasma**: instalar/agregar widget *Command Output* al panel → comando `~/.local/bin/sysmetrics line`, intervalo 1 s. Desactivar conky: quitar `conky.desktop` de `~/.config/autostart/` y cerrar el proceso (`killall conky`, manual).
+- **KDE Plasma 6**: `kpackagetool6 --type Plasma/Applet --install plasmoid/` (o `--upgrade` si existe) → clic derecho en el panel → *Añadir widgets* → **Sysmetrics** → añadir. Panel: temperatura CPU (`40°C` / `n/d`, rojo+negrita si ≥ `cpu_temp_c_th` o `class=warning`); clic: popup con el desglose desde `sysmetrics snapshot`. Config: clic derecho → *Configurar Sysmetrics…* (`command`, default `sysmetrics snapshot`; `interval`, 1; `cpu_temp_c_th`, 80). Alternativa: widget *Command Output* con `~/.local/bin/sysmetrics line` cada 1 s. Desactivar conky: quitar `conky.desktop` de `~/.config/autostart/` y cerrar el proceso (`killall conky`, manual).
 - **waybar**: `"custom/sysmetrics": { "exec": "sysmetrics waybar", "return-type": "json", "interval": 1 }`.
 - **polybar**: `[module/sysmetrics]` `type = custom/script`, `exec = sysmetrics polybar`, `interval = 1` (o `tail = true` con `sysmetrics polybar --watch 1`).
 - **i3blocks**: `[sysmetrics]` `command=sysmetrics i3blocks`, `interval=1`.
@@ -497,7 +508,7 @@ Sin `bats` (puede no existir): arnés propio `tests/run.sh` en POSIX sh, determi
 | Consumo `sysmetrics line --watch 1` | **0.7 % CPU** (< 1 %, §4) |
 | `sysmetrics --check` en el equipo real | `result: OK`, exit `0`: `k10temp` (hwmon2), `nouveau` (hwmon4), `enp4s0`, `/`; `gpu_busy_percent: no disponible` (esperado en `nouveau` → `{gpu_use}` = `n/d`) |
 | Dependencias externas | `sh`, `awk`, `df` y coreutils básicos (FR-28, SC-6) |
-| SC-10 (línea visible en el panel KDE) | **Pendiente**: validación visual manual del usuario (el agente no toca la UI) |
+| SC-10 (métricas visibles en el panel KDE) | **Cubierto post-v1.0.0** (Anexo D): plasmoid **Sysmetrics** instalado y añadido al panel del usuario (temperatura CPU en el panel, desglose en popup); validación visual manual del usuario |
 
 ### Decisiones de implementación respecto al plan inicial
 
@@ -521,4 +532,46 @@ Detalle ampliado (impacto y mitigación) en `README.md` § *Limitaciones conocid
 ### Trazabilidad
 
 - [README.md](../README.md) — qué es, métricas, exclusión de OS/VCore, instalación, uso, config, limitaciones, estado y licencia (MIT, ver `LICENSE`).
-- [docs/INSTALL-bars.md](INSTALL-bars.md) — KDE Plasma (Command Output + retiro de conky), waybar, polybar, i3blocks, xfce4-genmon y desinstalación.
+- [docs/INSTALL-bars.md](INSTALL-bars.md) — KDE Plasma 6 (plasmoid Sysmetrics + alternativa Command Output + retiro de conky), waybar, polybar, i3blocks, xfce4-genmon y desinstalación.
+
+---
+
+## Anexo D — Post-v1.0.0: plasmoid KDE Plasma 6 «Sysmetrics» (2026-12-22)
+
+**Motivo**: en KDE el widget *Command Output* mostraba la línea completa como
+texto y no coloreaba por umbral. Se implementó un plasmoid propio en el repo
+(`plasmoid/`) que lee `sysmetrics snapshot` y aprovecha KDE/Plasma:
+
+- **Panel inferior** (`compactRepresentation`): solo la **temperatura del
+  CPU** como texto (`40°C`; `n/d` si `cpu_temp_c` es `null`). Refresco cada
+  `interval` s (default `1`). En **rojo y negrita** si
+  `cpu_temp_c >= cpu_temp_c_th` (default `80`) o si el snapshot trae
+  `"class":"warning"`.
+- **Clic** → popup nativo (`fullRepresentation`) con el desglose completo
+  desde `sysmetrics snapshot`: Uptime, CPU (% · temp), RAM (usada/total/%),
+  Disco `/` (usada/total/%), GPU (temp · uso · fan; solo si `gpu_present`) y
+  Red (↓/↑ con interfaz). Se cierra al hacer clic fuera. Si `sysmetrics` falla,
+  el popup muestra `sysmetrics falló` + detalle.
+- **Implementación**: `PlasmoidItem` en `contents/ui/main.qml`; datos con
+  `P5Support.DataSource` (`engine: "executable"`, one-shot por tick) + `Timer`;
+  `preferredRepresentation: compactRepresentation`. El popup usa un
+  `ColumnLayout` directo (sin `ScrollView`) para evitar el aviso QML de
+  *ScrollView* en Plasma 6.
+- **Configuración propia** (`contents/config/main.xml`, `config.qml`,
+  `ui/configGeneral.qml`): `command` (default `sysmetrics snapshot`; usar la
+  ruta absoluta `~/.local/bin/sysmetrics snapshot` si `plasmashell` no hereda
+  el `PATH`), `interval` (1–3600, default 1), `cpu_temp_c_th` (0–150, default
+  80). Es independiente del INI `~/.config/system-metrics-bar/config`.
+- **Instalación**: `kpackagetool6 --type Plasma/Applet --install plasmoid/` (o
+  `--upgrade`); añadir desde clic derecho en el panel → *Añadir widgets* →
+  **Sysmetrics**; retirar con *Quitar* y
+  `kpackagetool6 --type Plasma/Applet --uninstall com.sysmetrics.plasmoid`.
+  `install.sh` no lo instala ni toca el panel.
+- **Metadatos**: `metadata.json` (`KPackageStructure: Plasma/Applet`, `Id:
+  com.sysmetrics.plasmoid`, `Name: Sysmetrics`, `Version: 1.0.0`, licencia MIT,
+  `X-Plasma-API-Minimum-Version: 6.0`).
+- **Relación con D11**: revisa la decisión de no applet QML; el widget
+  *Command Output* se mantiene documentado como alternativa (muestra
+  `sysmetrics line` completa en el panel, sin color por umbral). `detect` sigue
+  sugiriendo `line (widget Command Output)` para `plasmashell` (no conoce el
+  plasmoid; sin cambios en `sysmetrics`).
